@@ -4,13 +4,15 @@ Play one phone's music on up to 5 more devices at once, in sync, each with its o
 
 ## Install
 
-**1. Download:** open [unison.apk](https://github.com/Wardcode-frame/unison/releases/latest/download/unison.apk) on your phone and tap it.
+**1. Download:** open [unison.apk](https://github.com/Wardcode-frame/unison/releases/latest/download/unison.apk) on your phone.
 
 **2. Termux:**
 
 ```sh
-curl -fLO https://github.com/Wardcode-frame/unison/releases/latest/download/unison.apk && termux-open unison.apk
+termux-open-url https://github.com/Wardcode-frame/unison/releases/latest/download/unison.apk
 ```
+
+Then open the file and tap **Install**. Android warns about any app from outside the Play Store, so allow it when asked.
 
 ## Use
 
