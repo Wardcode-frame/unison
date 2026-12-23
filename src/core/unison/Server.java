@@ -57,7 +57,15 @@ final class Server implements Closeable {
 
     @Override public void close() {
         quiet(socket);
-        for (Peer p : peers()) quiet(p.socket);
+        List<Peer> all = peers();
+        for (Peer p : all) p.leave("s end");
+        try {
+            // Time for the goodbye to go out.
+            Thread.sleep(300);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        for (Peer p : all) quiet(p.socket);
     }
 
     private void accept() {
@@ -107,7 +115,7 @@ final class Server implements Closeable {
         }
         out.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
                 + Ws.accept(wsKey) + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-        Peer p = new Peer(s, param(path, "n"));
+        Peer p = new Peer(s, param(path, "n"), param(path, "i"));
         // The key travels in the query, so compare it in constant time.
         p.allowed = MessageDigest.isEqual(bytes(key), bytes(param(path, "k")));
         if (!add(p)) {
@@ -141,15 +149,15 @@ final class Server implements Closeable {
     }
 
     private synchronized boolean add(Peer p) {
-        if (removed.contains(p.id())) p.allowed = false;
+        if (removed.contains(p.id)) p.allowed = false;
         // A device that dropped off Wi-Fi comes back before its old socket times out: replace it.
         for (Peer old : new ArrayList<>(peers)) {
-            if (old.name.equals(p.name) && old.address.equals(p.address) && (p.allowed || !old.allowed)) {
-                old.leave();
+            if (old.id.equals(p.id) && (p.allowed || !old.allowed)) {
+                old.leave("s no");
             }
         }
         if (count(p.allowed) >= (p.allowed ? MAX : MAX_WAITING)) return false;
-        int[] saved = settings.get(p.name);
+        int[] saved = settings.get(p.id);
         if (saved != null) {
             p.volume = saved[0];
             p.trim = saved[1];
@@ -167,7 +175,8 @@ final class Server implements Closeable {
     /** One linked device. */
     final class Peer {
         final String name;
-        final InetAddress address;
+        /** Stays the same for one device, so its volume and timing come back with it. */
+        private final String id;
         volatile boolean allowed;
         volatile int volume = 80, trim;
         volatile double error = Double.NaN;
@@ -175,11 +184,10 @@ final class Server implements Closeable {
         private final Socket socket;
         private final LinkedBlockingDeque<byte[]> queue = new LinkedBlockingDeque<>();
 
-        Peer(Socket s, String name) {
+        Peer(Socket s, String name, String id) {
             socket = s;
-            address = s.getInetAddress();
-            String clean = name.replaceAll("\\p{C}", "").trim();
-            this.name = clean.isEmpty() ? "Device" : clean.substring(0, Math.min(40, clean.length()));
+            this.name = clean(name, "Device");
+            this.id = clean(id, s.getInetAddress().getHostAddress() + " " + this.name);
         }
 
         /** Lets a waiting device in. False when five are already linked. */
@@ -187,7 +195,7 @@ final class Server implements Closeable {
             synchronized (Server.this) {
                 if (!allowed && count(true) >= MAX) return false;
                 allowed = true;
-                removed.remove(id());
+                removed.remove(id);
             }
             greet();
             changed.run();
@@ -206,27 +214,23 @@ final class Server implements Closeable {
             say("d " + trim);
         }
 
-        private String id() {
-            return address.getHostAddress() + " " + name;
-        }
-
         /** Unlinks the device until it is allowed again. */
         void remove() {
             synchronized (Server.this) {
                 if (removed.size() > 100) removed.clear();
-                removed.add(id());
+                removed.add(id);
             }
-            leave();
+            leave("s no");
         }
 
         /** Says goodbye, so that the device does not come back by itself. */
-        private void leave() {
+        private void leave(String goodbye) {
             synchronized (Server.this) {
                 peers.remove(this);
             }
             allowed = false;
             queue.clear();
-            say("s no");
+            say(goodbye);
             push(Ws.frame(Ws.CLOSE, new byte[0], false));
             push(new byte[0]);
             changed.run();
@@ -235,7 +239,7 @@ final class Server implements Closeable {
         private void save() {
             synchronized (Server.this) {
                 if (settings.size() > 100) settings.clear();
-                settings.put(name, new int[] {volume, trim});
+                settings.put(id, new int[] {volume, trim});
             }
         }
 
@@ -293,6 +297,11 @@ final class Server implements Closeable {
                 quiet(socket);
             }
         }
+    }
+
+    private static String clean(String s, String otherwise) {
+        s = s.replaceAll("\\p{C}", "").trim();
+        return s.isEmpty() ? otherwise : s.substring(0, Math.min(40, s.length()));
     }
 
     static String param(String path, String name) {

@@ -44,6 +44,7 @@ public final class Session extends Service {
     boolean blocked;
     private static final int BATCH = 24;
     private boolean finding;
+    private double findAt, findWait;
 
     // Joining
     Client client;
@@ -59,6 +60,7 @@ public final class Session extends Service {
         boolean on;
         int volume = 80, trim;
         Player player;
+        Speaker speaker;
     }
 
     @Override public IBinder onBind(Intent i) {
@@ -137,10 +139,10 @@ public final class Session extends Service {
 
     private void share(Intent consent) {
         try {
-            server = new Server(Server.PORT, key(this), page(), this::changed);
+            server = new Server(Server.PORT, secret(this, "key"), page(), this::changed);
         } catch (IOException busy) {
             try {
-                server = new Server(0, key(this), page(), this::changed);
+                server = new Server(0, secret(this, "key"), page(), this::changed);
             } catch (IOException e) {
                 fail("Could not open a network port.");
                 return;
@@ -236,7 +238,8 @@ public final class Session extends Service {
     }
 
     private void mute(int id) {
-        if (muted.containsKey(id)) return;
+        // Never silence an app that cannot be captured: nothing would be heard anywhere.
+        if (blocked || muted.containsKey(id)) return;
         try {
             muted.put(id, new Muted(id));
             unmutedSince = Ws.now();
@@ -252,14 +255,20 @@ public final class Session extends Service {
 
         Muted(int id) {
             ear = listen(id);
+            DynamicsProcessing d = null;
             try {
-                gain = new DynamicsProcessing(Integer.MAX_VALUE, id, null);
-                gain.setInputGainAllChannelsTo(-200);
-                gain.setEnabled(true);
+                d = new DynamicsProcessing(Integer.MAX_VALUE, id, null);
+                d.setInputGainAllChannelsTo(-200);
+                // Without this check a phone that refuses would play the original and the delayed copy.
+                if (d.setEnabled(true) != AudioEffect.SUCCESS || !d.hasControl() || !d.getEnabled()) {
+                    throw new IllegalStateException("cannot mute");
+                }
             } catch (RuntimeException e) {
+                if (d != null) d.release();
                 ear.release();
                 throw e;
             }
+            gain = d;
         }
 
         void release() {
@@ -271,8 +280,9 @@ public final class Session extends Service {
     private static Visualizer listen(int id) {
         Visualizer v = new Visualizer(id);
         v.setMeasurementMode(Visualizer.MEASUREMENT_MODE_PEAK_RMS);
-        v.setEnabled(true);
-        return v;
+        if (v.setEnabled(true) == Visualizer.SUCCESS) return v;
+        v.release();
+        throw new IllegalStateException("cannot listen");
     }
 
     /** Whether a session is making sound (louder than -70 dB). */
@@ -287,11 +297,13 @@ public final class Session extends Service {
 
     /**
      * Finds the session that is playing when no app announced one, by listening to recent sessions.
-     * Session ids come from a counter, so the newest are just below the next id.
+     * Session ids come from a counter, so the newest are just below the next id. A wrong pick
+     * corrects itself: {@link #watch} searches again when the music is not what was muted.
      */
     private void find() {
-        int top = getSystemService(AudioManager.class).generateAudioSessionId(), found = 0;
-        for (int start = top - 8; found == 0 && start > Math.max(0, top - 8 * 2000) && now == this; start -= 8 * BATCH) {
+        int top = getSystemService(AudioManager.class).generateAudioSessionId();
+        List<Integer> found = new ArrayList<>();
+        for (int start = top - 8; found.isEmpty() && start > Math.max(0, top - 8 * 2000) && now == this; start -= 8 * BATCH) {
             Visualizer[] ears = new Visualizer[BATCH];
             for (int i = 0; i < BATCH && start - 8 * i > 0; i++) {
                 try {
@@ -301,20 +313,26 @@ public final class Session extends Service {
                 }
             }
             SystemClock.sleep(80);
+            boolean any = false;
+            for (Visualizer v : ears) any |= v != null && loud(v);
+            // Look twice, so a passing notification sound is not mistaken for music.
+            if (any) SystemClock.sleep(700);
             for (int i = 0; i < BATCH; i++) {
                 if (ears[i] == null) continue;
-                if (loud(ears[i])) found = start - 8 * i;
+                if (any && loud(ears[i])) found.add(start - 8 * i);
                 ears[i].release();
             }
         }
-        int id = found;
         main.post(() -> {
             if (now != this) return;
             finding = false;
-            if (id == 0) return;
+            // Search less and less often while nothing turns up.
+            findWait = found.isEmpty() ? Math.min(30000, findWait * 2 + 1000) : 0;
+            findAt = Ws.now() + findWait;
+            if (found.isEmpty()) return;
             // The music moved to another app, so the old mutes are no longer needed.
             for (Integer old : new ArrayList<>(muted.keySet())) unmute(old);
-            mute(id);
+            for (int id : found) mute(id);
             watch();
         });
     }
@@ -342,17 +360,27 @@ public final class Session extends Service {
         }
         for (Local l : locals.values()) if (l.player != null) others--;
         if (hearing() || others <= 0) silentSince = Ws.now();
-        boolean was = blocked;
         blocked = others > 0 && Ws.now() - silentSince > 8000;
-        if (blocked && !was) {
+        if (blocked) {
             // Give the phone its sound back rather than leaving everything silent.
             for (Integer id : new ArrayList<>(muted.keySet())) unmute(id);
         }
         for (Muted m : muted.values()) if (loud(m.ear)) unmutedSince = Ws.now();
         // Sound that comes from none of the muted sessions means another app took over.
-        if (Ws.now() - heardAt < 300 && Ws.now() - unmutedSince > (synced() ? 3000 : 0) && !finding) {
+        if (Ws.now() - heardAt < 300 && Ws.now() - unmutedSince > (synced() ? 3000 : 0)
+                && !finding && Ws.now() > findAt) {
             finding = true;
             Server.thread("find", this::find);
+        }
+        int playing = 0;
+        for (Local l : locals.values()) if (l.player != null) playing++;
+        for (Local l : locals.values()) {
+            // Android may not play on two outputs at once. Two copies on one speaker would sound awful.
+            if (l.player == null || playing < 2 || !l.speaker.astray()) continue;
+            l.on = false;
+            playing--;
+            main.post(() -> android.widget.Toast.makeText(this, l.name + " cannot play at the same time on this phone.",
+                    android.widget.Toast.LENGTH_LONG).show());
         }
         outputs();
     }
@@ -398,7 +426,8 @@ public final class Session extends Service {
         for (Local l : locals.values()) {
             boolean want = l.on && synced();
             if (want && l.player == null) {
-                l.player = new Player(new Speaker(l.device));
+                l.speaker = new Speaker(l.device);
+                l.player = new Player(l.speaker);
                 l.player.volume(l.volume);
                 l.player.trim(l.trim);
                 l.player.start();
@@ -471,13 +500,15 @@ public final class Session extends Service {
                     else if (now == this) player.volume(change > 0 ? volume : 0);
                 }, main).build();
         am.requestAudioFocus(focus);
-        client = new Client(address, port, key, name(this), new Client.Events() {
+        client = new Client(address, port, key, name(this), secret(this, "id"), new Client.Events() {
             @Override public void state(String s) {
                 main.post(() -> {
                     if (now != Session.this) return;
                     state = s;
                     if (s.equals("full")) fail("Five devices are already linked.");
                     if (s.equals("no")) fail("The other phone removed this device.");
+                    if (s.equals("end")) fail("The other phone stopped sharing.");
+                    if (s.equals("gone")) fail("Lost the connection to the other phone.");
                     changed();
                 });
             }
@@ -554,16 +585,16 @@ public final class Session extends Service {
         }
     }
 
-    /** Kept between runs so linked devices can come back by themselves. */
-    static String key(Context c) {
+    /** Random, and kept between runs: "key" lets linked devices come back, "id" tells them apart. */
+    static String secret(Context c, String name) {
         SharedPreferences p = c.getSharedPreferences("unison", MODE_PRIVATE);
-        String key = p.getString("key", null);
+        String key = p.getString(name, null);
         if (key == null) {
             Random r = new java.security.SecureRandom();
             StringBuilder s = new StringBuilder();
             for (int i = 0; i < 10; i++) s.append("abcdefghijkmnpqrstuvwxyz23456789".charAt(r.nextInt(32)));
             key = s.toString();
-            p.edit().putString("key", key).apply();
+            p.edit().putString(name, key).apply();
         }
         return key;
     }

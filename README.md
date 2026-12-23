@@ -9,7 +9,7 @@ Play one phone's music on up to 5 more devices at once, in sync, each with its o
 **2. Termux:**
 
 ```sh
-curl -LO https://github.com/Wardcode-frame/unison/releases/latest/download/unison.apk && termux-open unison.apk
+curl -fLO https://github.com/Wardcode-frame/unison/releases/latest/download/unison.apk && termux-open unison.apk
 ```
 
 ## Use
@@ -23,10 +23,11 @@ curl -LO https://github.com/Wardcode-frame/unison/releases/latest/download/uniso
 
 - **One Bluetooth device per phone.** Android does not let apps play to two at once. With LE Audio
   headphones, try *Audio sharing* in the Bluetooth settings.
-- **Works with** YouTube Music, YouTube and most players. Spotify, Chrome and a few others block sharing.
+- **Music apps:** works with YouTube Music, YouTube and any player that allows audio capture. Spotify and
+  Chrome block it, and Unison tells you when that happens.
 - **Hear an echo?** Some speakers hide their delay. Tap − or + under that device.
 - Sharing needs Android 10. Playing along needs Android 8, or any recent browser.
-- Sound stays on your network. Nothing is uploaded.
+- Sound goes straight to the devices you allow, unencrypted, and never to the internet. Use Wi-Fi you trust.
 
 ## Build
 

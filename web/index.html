@@ -80,8 +80,9 @@ const $ = id => document.getElementById(id), now = () => performance.now(), ua =
 const s = {}
 // The host lists devices, and remembers their volume and trim, by name
 let name = (/iPhone|iPad|Android|Mac|Windows|Linux/.exec(ua) || 'Browser') + ' ' + (Math.random() * 90 + 10 | 0)
-try { name = localStorage.name ||= name } catch { }
-let on, ws, live, last, ctx, fade, gain, offset, pings, maps, tail, paused, trim = 0, sent = 0
+let id = Math.random().toString(36).slice(2), heardAny
+try { name = localStorage.name ||= name; id = localStorage.id ||= id } catch { }
+let on, ws, last, ctx, fade, gain, offset, pings, maps, tail, paused, trim = 0, sent = 0
 
 const say = (text, label = 'Stop') => { $('msg').textContent = text; $('btn').textContent = label }
 const state = text => { on = text; paused || say(text) }
@@ -129,24 +130,25 @@ function stop(text) {
 function connect() {
   if (ws) ws.onclose = ws.onmessage = null, ws.close()
   pings = []
-  live = 0
+  heardAny = 0
   last = now()
   s.seq = NaN
-  ws = new WebSocket(`ws://${location.host}/ws?k=${location.hash.slice(1)}&n=${encodeURIComponent(name)}`)
+  ws = new WebSocket(`ws://${location.host}/ws?k=${location.hash.slice(1)}&n=${encodeURIComponent(name)}&i=${id}`)
   ws.binaryType = 'arraybuffer'
   ws.onopen = ping
   ws.onclose = () => { last = now(); state('Reconnecting…') }
   ws.onmessage = ({ data }) => {
     if (data.byteLength) return play(data)
     const [type, a, b] = data.split(' ')
-    if (type == 'P') offset = clock(pings, +a, +b, last = now()), live = 1, pings.length < 5 && ping()
+    if (type == 'P') offset = clock(pings, +a, +b, last = now()), pings.length < 5 && ping()
     if (type == 'k') history.replaceState(0, '', '#' + a) // reconnects and reloads skip Allow
     if (type == 'd') trim = +a
     if (type == 'v') $('vol').value = a, volume()
-    if (a == 'ok') $('box').hidden = false, state('Playing in sync. Keep this page open.')
+    if (a == 'ok') $('box').hidden = false, state('Syncing…')
     if (a == 'wait') state(`On the host phone, tap Allow for “${name}”.`)
     if (a == 'full') stop('Five devices are already linked.')
     if (a == 'no') stop('Removed by the host.')
+    if (a == 'end') stop('The host stopped sharing.')
   }
 }
 
@@ -173,6 +175,7 @@ function play(data) {
   const from = s.n / rate, to = (s.n += count) / rate, g = fade.gain
   s.p += count * s.v - len
   source.start(from)
+  if (!heardAny) heardAny = 1, state('Playing in sync. Keep this page open.')
   // Always end in a 5 ms fade, cancelled if the next packet follows on, so no gap clicks
   if (s.jump) g.setValueAtTime(0, from), g.linearRampToValueAtTime(1, from + .005)
   else g.cancelScheduledValues(from - .006)
@@ -184,7 +187,7 @@ function play(data) {
 setInterval(() => {
   if (!on) return
   const quiet = now() - last
-  if (ws.readyState > 1 ? quiet > 1e3 : quiet > 5e3 && (live || !ws.readyState)) state('Reconnecting…'), connect()
+  if (ws.readyState > 1 ? quiet > 1e3 : quiet > 5e3) state('Reconnecting…'), connect()
   ping()
 }, 250)
 // On Android the app is better: it plays with the screen off. Without it, this downloads it.

@@ -15,6 +15,7 @@ public final class Tests {
         stamp();
         for (double drift : new double[] {0, 100e-6, -100e-6}) sync(drift);
         recovers();
+        losses();
         trims();
         linking();
         System.out.println("java: all passed in " + (System.nanoTime() - start) / 1000000 + " ms");
@@ -90,7 +91,7 @@ public final class Tests {
         final TreeMap<Double, Long> times = new TreeMap<>();
         long written;
         double jump;
-        int sent, total;
+        int sent, total, lost = -1;
         Player player;
         Runnable each = () -> {};
 
@@ -110,7 +111,7 @@ public final class Tests {
             written += frames;
             double now = written / rate + jump;
             while (sent < total && sent * 20 < now) {
-                player.offer(tone(sent), sent * 20 + 700);
+                if (sent != lost) player.offer(tone(sent), sent * 20 + 700);
                 sent++;
             }
             each.run();
@@ -179,6 +180,19 @@ public final class Tests {
         for (int s = 8; s < 17; s++) check(Math.abs(measured(f, f.all(), s * 48000)) < 1, "no recovery at " + s);
     }
 
+    /** Lost packets leave a short faded hole, and the next sound is on time again. */
+    static void losses() {
+        Fake f = new Fake(0, 100, 900);
+        f.lost = 400;
+        Player p = f.player = new Player(f);
+        p.run();
+        short[] a = f.all();
+        int hole = (int) ((400 * 20 + 700 - 100) * 48), step = 0;
+        check(Math.abs(measured(f, a, hole + 1920)) < 1, "late again after a loss");
+        for (int i = hole - 9600; i < hole + 48000; i++) step = Math.max(step, Math.abs(a[i + 1] - a[i]));
+        check(step < 200, "a loss clicked: " + step);
+    }
+
     static void trims() {
         Fake f = new Fake(0, 100, 900);
         Player p = f.player = new Player(f);
@@ -215,7 +229,7 @@ public final class Tests {
     }
 
     static Client link(Server s, String key, String name, Log log) {
-        Client c = new Client("127.0.0.1", s.port(), key, name, log);
+        Client c = new Client("127.0.0.1", s.port(), key, name, "id " + name, log);
         c.start();
         return c;
     }
@@ -274,6 +288,14 @@ public final class Tests {
         clients[1] = link(s, "secret", "Speaker 1", logs[1] = new Log());
         eventually(() -> logs[1].volume == 33, "volume remembered");
 
+        // Another device with the same name keeps its own settings.
+        clients[1].close();
+        eventually(() -> s.peers().size() == 4, "left again");
+        Log twin = new Log();
+        Client other = new Client("127.0.0.1", s.port(), "secret", "Speaker 1", "another id", twin);
+        other.start();
+        eventually(() -> twin.volume == 80, "own settings");
+
         // Junk only hurts its sender.
         try (Socket junk = new Socket("127.0.0.1", s.port())) {
             junk.getOutputStream().write("\0\0\r\n\r\n".getBytes());
@@ -281,6 +303,7 @@ public final class Tests {
         clients[2].say("p nonsense");
         eventually(() -> s.peers().size() == 5 && logs[2].state.equals("ok"), "survives junk");
         s.close();
+        eventually(() -> twin.state.equals("end") && !other.isAlive(), "told that sharing stopped");
     }
 
     static Server.Peer peer(Server s, String name) {

@@ -32,7 +32,8 @@ final class Player extends Thread {
     private final Out out;
     private final LinkedBlockingDeque<Packet> queue = new LinkedBlockingDeque<>();
     private final Resampler resampler = new Resampler();
-    private final short[] silence = new short[FRAMES * 2];
+    /** The last frame written, so that cuts can fade out instead of clicking. */
+    private short left, right;
     /** Packets left in which small errors are fixed by a jump instead of slowly. */
     private int tight = 150;
 
@@ -67,38 +68,48 @@ final class Player extends Thread {
     @Override public void run() {
         try {
             boolean playing = false;
-            double smooth = 0;
+            double smooth = 0, expected = 0;
             while (!stopped) {
                 double next = out.next();
                 // Silence keeps the output running, so its clock stays readable through any gap.
                 Packet p = Double.isNaN(next) ? null : queue.poll();
                 if (p == null) {
-                    out.write(silence, 240);
+                    hush(240);
                     playing = false;
                     error = Double.NaN;
                     continue;
                 }
                 double late = next - (p.when + trim);
+                int n = p.pcm.length / 2;
+                // Packets were lost on the way, or the clock was corrected: line up again at once.
+                if (Math.abs(p.when - expected) > 10) playing = false;
+                expected = p.when + n / (double) RATE;
+                if (!playing) tight = 150;
                 if (retune) {
                     retune = false;
                     tight = 150;
                     smooth = late;
                 }
                 smooth = playing ? smooth + (late - smooth) * .1 : late;
-                double limit = !playing ? 1 : tight > 0 ? 8 : 60;
+                double limit = !playing ? 0 : tight > 0 ? 8 : 60;
                 if (tight > 0) tight--;
-                if (Math.abs(smooth) > limit) {
-                    int n = p.pcm.length / 2, skip = (int) Math.round(smooth * RATE);
+                if (Math.abs(smooth) >= limit) {
+                    int skip = (int) Math.round(smooth * RATE);
+                    // A packet from a wrong clock must not hold up the output.
+                    if (skip < -2000 * RATE) {
+                        playing = false;
+                        continue;
+                    }
+                    if (skip > 0 && (left | right) != 0) {
+                        hush(240);
+                        skip += 240;
+                    }
                     if (skip >= n) {
                         // Too late to be heard at all.
                         playing = false;
                         continue;
                     }
-                    for (int gap = -skip; gap > 0 && !stopped; gap -= FRAMES) {
-                        // A packet from a wrong clock must not hold up the output for long.
-                        if (gap > 2000 * RATE) break;
-                        out.write(silence, Math.min(gap, FRAMES));
-                    }
+                    for (int gap = -skip; gap > 0 && !stopped; gap -= FRAMES) hush(Math.min(gap, FRAMES));
                     resampler.reset(Math.max(0, skip));
                     smooth = 0;
                 }
@@ -106,10 +117,26 @@ final class Player extends Thread {
                 error = smooth;
                 int frames = resampler.run(p.pcm, Math.max(-.005, Math.min(.005, smooth / 2000)));
                 out.write(resampler.out, frames);
+                if (frames > 0) {
+                    left = resampler.out[frames * 2 - 2];
+                    right = resampler.out[frames * 2 - 1];
+                }
             }
         } finally {
             out.close();
         }
+    }
+
+    /** Writes silence, starting with a fade of up to 5 ms from the last sound. */
+    private void hush(int frames) {
+        short[] pcm = new short[frames * 2];
+        int fade = Math.min(240, frames);
+        for (int i = 0; i < fade; i++) {
+            pcm[i * 2] = (short) (left * (fade - i) / fade);
+            pcm[i * 2 + 1] = (short) (right * (fade - i) / fade);
+        }
+        left = right = 0;
+        out.write(pcm, frames);
     }
 
     /** Cubic resampler for ratios very close to one. State carries over between packets. */

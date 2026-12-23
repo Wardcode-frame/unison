@@ -19,11 +19,11 @@ if [ "${1:-}" = test ]; then
   javac -nowarn -d build/core src/core/unison/*.java test/unison/*.java 2>/dev/null ||
     javac -d build/core src/core/unison/*.java test/unison/*.java
   java -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -cp build/core unison.Tests & java_test=$!
-  node test/web.mjs & web_test=$!
 fi
 
 # Comments and indentation stay in the source only.
 sed -E 's/^ +//; /^\/\//d; /^$/d' web/index.html > build/web/index.html
+if [ "${1:-}" = test ]; then node test/web.mjs build/web/index.html & web_test=$!; fi
 "$tools/aapt2" compile --dir res -o build/res.zip
 "$tools/aapt2" link -o build/app.zip -I "$platform" --manifest AndroidManifest.xml -A build/web \
   --java build/gen --custom-package unison --min-sdk-version 26 --target-sdk-version 36 \
@@ -33,8 +33,10 @@ javac -g:none -nowarn -Xlint:-options --release 17 -XDstringConcat=inline -cp "$
 find build/app -name '*.class' > build/classes.txt
 java -XX:TieredStopAtLevel=1 -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 26 \
   --lib "$platform" --pg-conf shrink.pro --output build/dex @build/classes.txt
-(cd build/dex && zip -q -9 -X ../app.zip classes.dex)
-"$tools/zipalign" -f 4 build/app.zip build/aligned.apk
+"$tools/aapt2" optimize --collapse-resource-names --shorten-resource-paths -o build/small.zip build/app.zip
+unzip -q build/small.zip -d build/dex
+(cd build/dex && zip -q -r -9 -X -D -n .arsc ../packed.zip .)
+"$tools/zipalign" -f 4 build/packed.zip build/aligned.apk
 
 if [ -z "${KEYSTORE:-}" ]; then
   KEYSTORE=${TMPDIR:-/tmp}/unison-debug.jks KEY_PASS=unison

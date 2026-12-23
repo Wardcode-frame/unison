@@ -9,17 +9,27 @@ final class Speaker implements Player.Out {
     static final java.util.Set<Integer> SESSIONS = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private final AudioDeviceInfo device;
-    private final double guess;
     private final AudioTimestamp stamp = new AudioTimestamp();
-    private AudioTrack track;
+    private volatile AudioTrack track;
     private volatile float gain = 1;
-    private long written;
+    private volatile long written;
     private double checked, heard = Double.NaN, heardAt;
 
     /** @param device where to play, or null to follow the system. */
     Speaker(AudioDeviceInfo device) {
         this.device = device;
-        guess = device != null && device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ? 150 : 30;
+    }
+
+    private static boolean bluetooth(AudioDeviceInfo d) {
+        return d != null && (d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || d.getType() == 26 || d.getType() == 27);
+    }
+
+    /** True when Android plays this somewhere other than the device that was asked for. */
+    boolean astray() {
+        AudioTrack t = track;
+        AudioDeviceInfo d = t == null || written < 96000 ? null : t.getRoutedDevice();
+        return d != null && device != null && (d.getType() != device.getType()
+                || !String.valueOf(d.getProductName()).contentEquals(device.getProductName()));
     }
 
     private void open() {
@@ -70,7 +80,7 @@ final class Speaker implements Player.Out {
                 at = stamp.nanoTime / 1e6 - stamp.framePosition / 48.0;
             } else if (written > 48000) {
                 // Some outputs never report timestamps. The play head is close enough to trim by hand.
-                at = now - (t.getPlaybackHeadPosition() & 0xffffffffL) / 48.0 + guess;
+                at = now - (t.getPlaybackHeadPosition() & 0xffffffffL) / 48.0 + (bluetooth(t.getRoutedDevice()) ? 150 : 30);
             }
             double ahead = at + written / 48.0 - now;
             if (ahead > -50 && ahead < 3000) {

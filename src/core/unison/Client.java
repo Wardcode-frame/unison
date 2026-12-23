@@ -8,14 +8,17 @@ import java.nio.charset.StandardCharsets;
 /** Links to a host, keeps the clocks aligned and hands over packets stamped in local time. */
 final class Client extends Thread {
     interface Events {
-        /** One of: connecting, wait, ok, full, no. */
+        /** One of: connecting, wait, ok, and for good: full, no, end, gone. */
         void state(String s);
         void volume(int v);
         void trim(int ms);
         void audio(short[] pcm, double when);
     }
 
-    private final String host, name;
+    /** How long to keep looking for a host that vanished. */
+    private static final double PATIENCE = 600000;
+
+    private final String host, name, id;
     private final int port;
     private final Events events;
     private final Clock clock = new Clock();
@@ -23,20 +26,24 @@ final class Client extends Thread {
     private volatile boolean stopped;
     private volatile Socket socket;
     private OutputStream out;
+    private boolean linked;
 
-    Client(String host, int port, String key, String name, Events events) {
+    Client(String host, int port, String key, String name, String id, Events events) {
         super("client");
         this.host = host;
         this.port = port;
         this.key = key;
         this.name = name;
+        this.id = id;
         this.events = events;
         setDaemon(true);
     }
 
     @Override public void run() {
+        double seen = Ws.now();
         while (!stopped) {
             events.state("connecting");
+            linked = false;
             try {
                 if (!session()) return;
             } catch (IOException | RuntimeException e) {
@@ -45,8 +52,14 @@ final class Client extends Thread {
                 Socket s = socket;
                 if (s != null) Server.quiet(s);
             }
+            if (linked) seen = Ws.now();
+            double lost = Ws.now() - seen;
+            if (lost > PATIENCE) {
+                events.state("gone");
+                return;
+            }
             try {
-                if (!stopped) Thread.sleep(1000);
+                if (!stopped) Thread.sleep(lost < 60000 ? 1000 : 5000);
             } catch (InterruptedException e) {
                 return;
             }
@@ -80,10 +93,12 @@ final class Client extends Thread {
         DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 16384));
         OutputStream o = s.getOutputStream();
         o.write(("GET /ws?k=" + URLEncoder.encode(key, "UTF-8") + "&n=" + URLEncoder.encode(name, "UTF-8")
+                + "&i=" + URLEncoder.encode(id, "UTF-8")
                 + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                 + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dW5pc29uLXJlY2VpdmVyIQ==\r\n\r\n")
                 .getBytes(StandardCharsets.US_ASCII));
         if (!Ws.head(in).startsWith("HTTP/1.1 101")) throw new IOException("not a Unison host");
+        linked = true;
         clock.reset();
         synchronized (this) {
             out = o;
@@ -128,7 +143,7 @@ final class Client extends Thread {
                 break;
             case "s":
                 events.state(a[1]);
-                return !a[1].equals("full") && !a[1].equals("no");
+                return a[1].equals("ok") || a[1].equals("wait");
         }
         return true;
     }

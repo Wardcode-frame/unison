@@ -1,9 +1,9 @@
 // Runs web/index.html against a simulated host, network, clock drift and audio device.
-// Usage: node test/web.mjs
+// Usage: node test/web.mjs [page]
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8')
+const html = readFileSync(process.argv[2] ?? new URL('../web/index.html', import.meta.url), 'utf8')
 const [maths, page] = [...html.matchAll(/<script>([^]*?)<\/script>/g)].map(m => m[1])
 const { K, clock, heard, resample } = new Function(maths + ';return { K, clock, heard, resample }')()
 const near = (a, b, tolerance, what) => assert(Math.abs(a - b) <= tolerance, `${what}: ${a}, expected ${b} ± ${tolerance}`)
@@ -152,9 +152,23 @@ for (const options of [
   const first = r.used.indexOf(1), final = r.used.lastIndexOf(1)
   assert(r.used.subarray(first, final).every(Boolean), 'gap in steady play')
   smooth(r, options.rate)
-  assert.match(r.sockets[0].url, /^ws:\/\/h:4747\/ws\?k=key&n=\w+%20\d\d$/)
+  assert.match(r.sockets[0].url, /^ws:\/\/h:4747\/ws\?k=key&n=\w+%20\d\d&i=[a-z0-9]+$/)
   const errors = r.sent.filter(m => /^e -?\d+\.\d$/.test(m)).length
   assert(errors > 8 && errors < 13, `${errors} error reports`)
+}
+
+// Without clock replies nothing can play: never claim otherwise, and try a new connection.
+{
+  const seen = new Set()
+  const r = simulate({
+    rate: 48000, latency: 20, chrome: true, drift: 0, audioDrift: 0, seconds: 12,
+    script({ at, host, element }) {
+      host.dead = true
+      for (let t = 500; t < 11000; t += 100) at(t, () => seen.add(element('msg').textContent.split(/[ .…]/)[0]))
+    }
+  })
+  assert(!seen.has('Playing') && seen.has('Reconnecting'), `claimed ${[...seen]}`)
+  assert(r.sockets.length > 1, 'never reconnected')
 }
 
 // Lost packets, late packets, a dropped link, a dead link, trim, volume, waiting and removal.
@@ -178,7 +192,7 @@ for (const options of [
       at(15900, () => { note(); assert.equal(sockets.length, 3); assert.equal(element('btn').textContent, 'Start') })
     }
   })
-  assert.deepEqual(seen.map(s => s.split(/[ .…]/)[0]), ['On', 'Playing', 'Reconnecting', 'Playing', 'Playing', 'Removed'])
+  assert.deepEqual(seen.map(s => s.split(/[ .…]/)[0]), ['On', 'Syncing', 'Reconnecting', 'Playing', 'Syncing', 'Removed'])
   assert(r.sent.includes('v 80'))
   assert.match(r.sockets[1].url, /k=new&/)
   for (const [t, trim] of [[4900, 0], [5500, 0], [7400, 0], [9900, -100], [11500, -100], [14400, 100]]) near(r.error(t), trim, 1.5, `sync error at ${t}`)
