@@ -183,12 +183,21 @@ public final class Main extends Activity {
         String address = null;
         List<Server.Peer> peers = Collections.emptyList();
         if (s == null) {
-            b.append("idle").append(hosts.keySet()).append(Session.ended);
+            b.append("idle").append(hosts.keySet()).append(Session.ended).append(Usb.find(this) != null);
         } else if (s.server != null) {
             address = s.address();
             peers = s.server.peers();
             b.append(address).append(s.synced()).append(s.blocked).append(s.hearing());
-            for (Session.Local l : s.locals.values()) b.append(l.device.getId()).append(l.on);
+            for (Map.Entry<Integer, Session.Local> l : s.locals.entrySet()) {
+                b.append(l.getKey()).append(l.getValue().on);
+                Bt.Sink k = l.getValue().sink;
+                if (k != null) b.append(k.state).append(k.problem);
+            }
+            b.append(Usb.find(this) != null).append(s.trouble());
+            if (s.bt != null) {
+                b.append(s.bt.ready).append(s.bt.scanning);
+                for (Bt.Sink k : s.bt.found) b.append(k.name);
+            }
             for (Server.Peer p : peers) b.append(System.identityHashCode(p)).append(p.allowed);
         } else {
             b.append("join").append(s.state);
@@ -217,6 +226,7 @@ public final class Main extends Activity {
             text(c, "Share this phone's music", 20, R.color.text, true);
             text(c, "Android will ask to record audio and share the screen, because music counts as part of the screen. "
                     + "Unison takes only the sound, never the picture or the microphone.", 14, R.color.dim, false);
+            if (Usb.find(this) != null) text(c, "Your Bluetooth adapter is plugged in. Add speakers to it after you share.", 14, R.color.dim, false);
             button(c, "Share music", true, v -> share());
         }
 
@@ -248,36 +258,48 @@ public final class Main extends Activity {
             button(row, "Not now", false, v -> p.remove());
         }
 
-        if (s.synced()) {
-            for (Session.Local l : s.locals.values()) {
-                LinearLayout c = card();
-                Switch on = new Switch(this);
-                on.setText(l.name);
-                on.setTextSize(18);
-                on.setTypeface(Typeface.DEFAULT_BOLD);
-                on.setTextColor(getColor(R.color.text));
-                on.setMinHeight(dp(48));
-                on.setChecked(l.on);
-                on.setOnCheckedChangeListener((v, checked) -> {
-                    l.on = l.chosen = checked;
-                    s.outputs();
-                });
-                c.addView(on);
-                if (!l.on) continue;
-                slider(c, l.name, () -> l.volume, v -> {
-                    l.volume = v;
-                    if (l.player != null) l.player.volume(v);
-                });
-                trim(c, l.name, () -> l.trim, v -> {
-                    l.trim = Server.clamp(v, -250, 250);
-                    if (l.player != null) l.player.trim(l.trim);
-                    render();
-                });
+        boolean broken = s.trouble() != null;
+        if (broken) adapter(s);
+        for (Session.Local l : s.locals.values()) {
+            if (l.sink == null ? !s.synced() : broken) continue;
+            LinearLayout c = card();
+            LinearLayout row = row(c);
+            Switch on = new Switch(this);
+            on.setText(l.name);
+            on.setTextSize(18);
+            on.setTypeface(Typeface.DEFAULT_BOLD);
+            on.setTextColor(getColor(R.color.text));
+            on.setMinHeight(dp(48));
+            on.setChecked(l.on);
+            on.setOnCheckedChangeListener((v, checked) -> {
+                l.on = l.chosen = checked;
+                s.outputs();
+            });
+            row.addView(on, new LinearLayout.LayoutParams(0, -2, 1));
+            if (l.sink != null) {
+                TextView gap = text(row, "", 13, R.color.dim, false);
+                gap.setWidth(dp(12));
+                small(row, "✕", "Forget " + l.name, v -> s.bt.remove(l.sink));
             }
-            button(page, "Bluetooth settings", false, v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
-            text(page, "Android plays to one regular Bluetooth speaker at a time. For two or more LE Audio devices, "
-                    + "turn on Audio sharing there.", 13, R.color.dim, false);
+            if (!l.ready()) {
+                boolean busy = l.sink.state == Bt.State.CONNECTING;
+                text(c, busy ? "Connecting…" : l.sink.problem == null ? "Not connected" : l.sink.problem, 14, R.color.dim, false);
+                if (!busy && s.bt.ready) button(c, "Connect", false, v -> s.bt.connect(l.sink));
+                continue;
+            }
+            if (!l.on) continue;
+            slider(c, l.name, () -> l.volume, v -> {
+                l.volume = v;
+                if (l.player != null) l.player.volume(v);
+            });
+            trim(c, l.name, () -> l.trim, v -> {
+                l.trim = Server.clamp(v, -250, 250);
+                if (l.player != null) l.player.trim(l.trim);
+                render();
+            });
         }
+        if (!broken) adapter(s);
+        button(page, "Bluetooth settings", false, v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
 
         int linked = 0;
         for (Server.Peer p : peers) if (p.allowed) linked++;
@@ -321,6 +343,29 @@ public final class Main extends Activity {
         }
 
         button(page, "Stop sharing", false, v -> s.quit());
+    }
+
+    /** Everything about playing to more Bluetooth speakers than Android allows. */
+    private void adapter(Session s) {
+        android.hardware.usb.UsbDevice d = Usb.find(this);
+        if (d == null) {
+            text(page, "Android plays to one regular Bluetooth speaker at a time. For more, plug in a USB Bluetooth adapter. "
+                    + "For LE Audio devices, turn on Audio sharing in the Bluetooth settings.", 13, R.color.dim, false).setPadding(0, dp(14), 0, 0);
+            return;
+        }
+        if (s.bt != null && s.bt.ready && s.bt.sinks.size() >= Bt.MAX) return;
+        LinearLayout c = card();
+        text(c, s.trouble() != null ? "Bluetooth adapter" : "Add a Bluetooth speaker", 20, R.color.text, true);
+        if (!Usb.allowed(this, d)) {
+            button(c, "Use the plugged-in adapter", true, v -> Usb.ask(this, d));
+        } else if (s.bt == null || !s.bt.ready) {
+            text(c, s.trouble() != null ? s.trouble() : "Starting the adapter…", 14, R.color.dim, false);
+        } else {
+            text(c, "Put the speaker in pairing mode, and disconnect it from this phone's own Bluetooth.", 14, R.color.dim, false);
+            for (Bt.Sink k : s.bt.found) if (!k.name.isEmpty()) button(c, k.name, true, v -> s.bt.add(k));
+            if (s.bt.scanning) text(c, "Searching…", 14, R.color.dim, false);
+            else button(c, "Search", false, v -> s.bt.scan());
+        }
     }
 
     private void joined(Session s) {

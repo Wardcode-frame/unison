@@ -18,6 +18,9 @@ public final class Tests {
         losses();
         trims();
         linking();
+        sbc();
+        bluetooth();
+        firmware();
         System.out.println("java: all passed in " + (System.nanoTime() - start) / 1000000 + " ms");
         System.exit(0);
     }
@@ -310,4 +313,145 @@ public final class Tests {
         for (Server.Peer p : s.peers()) if (p.name.equals(name)) return p;
         throw new AssertionError("no peer " + name);
     }
+
+    /** Pinned to output that ffmpeg decoded with 63 dB (tone) and 16 dB (white noise) between signal and error. */
+    static void sbc() {
+        Sbc e = new Sbc();
+        java.util.zip.CRC32 sum = new java.util.zip.CRC32();
+        Random noise = new Random(1);
+        float[] pcm = new float[Sbc.FRAME * 2];
+        byte[] out = new byte[200];
+        for (int f = 0; f < 60; f++) {
+            for (int i = 0; i < Sbc.FRAME; i++) {
+                pcm[i * 2] = (float) (12000 * StrictMath.sin((f * Sbc.FRAME + i) * .13));
+                pcm[i * 2 + 1] = f < 30 ? pcm[i * 2] : noise.nextInt(20000) - 10000;
+            }
+            int bitpool = f % 2 == 0 ? 51 : 35, n = e.encode(pcm, bitpool, out, 3);
+            check(n == Sbc.length(bitpool) && n == (f % 2 == 0 ? 115 : 83), "SBC frame length");
+            check(out[3] == (byte) 0x9c && out[5] == bitpool, "SBC header");
+            sum.update(out, 3, n);
+        }
+        check(sum.getValue() == SBC, "SBC output changed: " + sum.getValue());
+    }
+
+    static void bluetooth() throws Exception {
+        FakeAdapter a = new FakeAdapter();
+        FakeAdapter.Speaker one = new FakeAdapter.Speaker(1, "New one"), two = new FakeAdapter.Speaker(2, "Old one");
+        two.old = true;
+        a.speakers.addAll(List.of(one, two));
+        Bt bt = a.bt = new Bt(a, "", () -> {});
+        bt.start();
+        eventually(() -> bt.ready, "adapter starts: " + bt.problem);
+        bt.scan();
+        eventually(() -> bt.found.size() == 2 && !bt.scanning, "both speakers and nothing else are found");
+        check(bt.found.get(0).name.equals("New one") && bt.found.get(1).name.equals("Old one"), "names");
+        for (Bt.Sink s : new ArrayList<>(bt.found)) bt.add(s);
+        Bt.Sink first = bt.sinks.get(0), second = bt.sinks.get(1);
+        try {
+            eventually(() -> first.state == Bt.State.READY && second.state == Bt.State.READY, "both connect");
+        } finally {
+            check(a.faults.isEmpty(), a.faults.toString());
+        }
+
+        Player loud = new Player(first), quiet = new Player(second);
+        loud.volume(100);
+        quiet.volume(50);
+        loud.start();
+        quiet.start();
+        eventually(() -> !Double.isNaN(first.next()) && !Double.isNaN(second.next()), "both start");
+        // The first said it holds sound for 300 ms. The second said nothing, so 200 ms is assumed.
+        check(Math.abs(first.next() - second.next() - 100) < 40, "each speaker's own delay counts");
+        eventually(() -> one.packets.size() > 8 && two.packets.size() > 8, "both play");
+        for (FakeAdapter.Speaker s : List.of(one, two)) {
+            int sequence = -1, time = 0;
+            for (byte[] p : s.packets) {
+                int q = (p[2] & 255) << 8 | p[3] & 255, t = java.nio.ByteBuffer.wrap(p).getInt(4), n = p[12];
+                check(p.length <= 895 && p[0] == (byte) 0x80 && p[13] == (byte) 0x9c, "a packet the speaker can take");
+                check(p.length == 13 + n * Sbc.length(p[15]) && p[15] <= (s.old ? 35 : 51), "whole frames within the speaker's limit");
+                check(sequence < 0 || q == sequence + 1 && t == time, "even numbering");
+                sequence = q;
+                time = t + n * Sbc.FRAME;
+            }
+        }
+        quiet.close();
+        int before = two.starts;
+        eventually(() -> Double.isNaN(second.next()), "one stops");
+        check(second.state == Bt.State.READY && !Double.isNaN(first.next()), "and stays connected while the other plays on");
+        Player again = new Player(second);
+        again.start();
+        eventually(() -> !Double.isNaN(second.next()) && two.starts > before, "and starts again");
+
+        a.vanish(one);
+        eventually(() -> first.state == Bt.State.CONNECTING, "a lost speaker is looked for");
+        check(!Double.isNaN(second.next()), "while the other plays on");
+        String saved = bt.save();
+        bt.close();
+        eventually(() -> a.closed && second.state == Bt.State.OFF, "closes");
+        check(a.faults.isEmpty(), a.faults.toString());
+
+        // Next time both come back by themselves, even though one has forgotten its key.
+        FakeAdapter b = new FakeAdapter();
+        b.speakers.addAll(List.of(one, two));
+        one.handle = one.there = one.media = two.handle = two.there = two.media = 0;
+        one.key = null;
+        byte[] key = two.key;
+        String[] last = {""};
+        Bt next = b.bt = new Bt(b, saved, () -> last[0] = b.bt.save());
+        next.start();
+        eventually(() -> next.sinks.stream().allMatch(s -> s.state == Bt.State.READY), "both come back");
+        check(two.key == key && one.key != null && next.save().split("\n").length == 2, "only the forgetful one pairs again");
+
+        next.remove(next.sinks.get(1));
+        check(!next.save().contains("Old one"), "forgotten at once");
+        eventually(() -> next.sinks.size() == 1 && last[0].split("\n").length == 1, "and for good");
+
+        // A speaker that disappears in the middle of a long stretch of music
+        Bt.Sink left = next.sinks.get(0);
+        short[] music = new short[2 * 2000000];
+        eventually(() -> {
+            left.write(music, 480);
+            return !Double.isNaN(left.next());
+        }, "plays");
+        Throwable[] crash = {null};
+        Thread writer = new Thread(() -> left.write(music, 2000000));
+        writer.setUncaughtExceptionHandler((t, e) -> crash[0] = e);
+        writer.setDaemon(true);
+        int heard = one.packets.size();
+        writer.start();
+        eventually(() -> one.packets.size() > heard, "plays on");
+        b.vanish(one);
+        eventually(() -> writer.getState() == Thread.State.TIMED_WAITING || !writer.isAlive(), "writes on");
+        check(crash[0] == null && left.state == Bt.State.CONNECTING, "a speaker lost while playing: " + crash[0]);
+        next.gone("unplugged");
+        next.start(); // Unplugged before it could start
+        check(next.sinks.get(0).state == Bt.State.OFF && "unplugged".equals(next.problem), "unplugged");
+        check(b.faults.isEmpty(), b.faults.toString());
+    }
+
+    /** A Realtek adapter gets the part of the file that fits it, with the version and configuration at the end. */
+    static void firmware() throws Exception {
+        java.nio.ByteBuffer f = java.nio.ByteBuffer.allocate(40000).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        byte[] patch = new byte[33000];
+        new Random(5).nextBytes(patch);
+        f.put("Realtech".getBytes()).putInt(0x01020304).putShort((short) 2);
+        f.putShort((short) 1).putShort((short) 2).putShort((short) 9).putShort((short) patch.length).putInt(100).putInt(200);
+        f.position(200);
+        f.put(patch);
+        FakeAdapter a = new FakeAdapter();
+        a.blank = true;
+        a.file = f.array();
+        Bt bt = a.bt = new Bt(a, "", () -> {});
+        bt.start();
+        eventually(() -> bt.ready, "starts with firmware");
+        java.nio.ByteBuffer want = java.nio.ByteBuffer.allocate(patch.length + 6).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        want.put(patch, 0, patch.length - 4).putInt(0x01020304).put(new byte[] {0x55, (byte) 0xab, 0x23, (byte) 0x87, 0, 0});
+        check(Arrays.equals(a.firmware.toByteArray(), want.array()) && a.faults.isEmpty(), "firmware " + a.faults);
+        bt.gone(null);
+        Bt again = a.bt = new Bt(a, "", () -> {});
+        again.start();
+        eventually(() -> again.ready || again.problem != null, "starts again");
+        check(again.ready && a.firmware.size() == want.capacity(), "the firmware stays until the adapter is unplugged");
+    }
+
+    private static final long SBC = 3443827068L;
 }

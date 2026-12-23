@@ -45,6 +45,13 @@ public final class Session extends Service {
     private static final int BATCH = 24;
     private boolean finding;
     private double findAt, findWait;
+    /** The adapter for more Bluetooth speakers, or null while none is plugged in and allowed. */
+    Bt bt;
+    private String plugged, refused;
+    private boolean searched;
+    /** Keys in {@link #locals} from here on are speakers on the adapter, so they come last. */
+    private static final int SINKS = 1 << 30;
+    private int sinks;
 
     // Joining
     Client client;
@@ -53,15 +60,20 @@ public final class Session extends Service {
     int volume = 80;
     private AudioFocusRequest focus;
 
-    /** One output of this phone. */
+    /** One output of this phone: its own, or a speaker on the adapter. */
     static final class Local {
         AudioDeviceInfo device;
+        Bt.Sink sink;
         String name;
         /** {@code chosen} means switched on by hand, so a new connection must not switch it off. */
         boolean on, chosen;
         int volume = 80, trim;
         Player player;
         Speaker speaker;
+
+        boolean ready() {
+            return sink == null || sink.state == Bt.State.READY;
+        }
     }
 
     @Override public IBinder onBind(Intent i) {
@@ -114,7 +126,10 @@ public final class Session extends Service {
             Client c = client;
             Server.thread("say", () -> c.say("e " + e));
         }
-        if (server != null) watch();
+        if (server != null) {
+            adapter();
+            watch();
+        }
         changed();
         main.postDelayed(this::tick, 1000);
     }
@@ -245,6 +260,46 @@ public final class Session extends Service {
         }
     }
 
+    /** Why the adapter cannot be used, or null. */
+    String trouble() {
+        return bt == null ? refused : bt.problem;
+    }
+
+    /** Starts using an adapter when one is plugged in, and stops when it is gone. */
+    private void adapter() {
+        android.hardware.usb.UsbDevice d = Usb.find(this);
+        if (d != null && !Usb.allowed(this, d)) d = null;
+        String name = d == null ? null : d.getDeviceName();
+        if (Objects.equals(name, plugged)) return;
+        plugged = name;
+        if (bt != null) bt.close();
+        bt = null;
+        refused = null;
+        if (d != null) {
+            SharedPreferences p = getSharedPreferences("unison", MODE_PRIVATE);
+            try {
+                Usb usb = new Usb(this, d);
+                Bt[] made = new Bt[1];
+                made[0] = bt = new Bt(usb, p.getString("speakers", ""), () -> main.post(() -> {
+                    if (bt == null || bt != made[0]) return;
+                    String speakers = bt.save();
+                    if (!speakers.equals(p.getString("speakers", ""))) p.edit().putString("speakers", speakers).apply();
+                    // The first time, go straight to looking for speakers.
+                    if (bt.ready && !searched && bt.sinks.isEmpty()) {
+                        searched = true;
+                        bt.scan();
+                    }
+                    outputs();
+                }));
+                usb.read(bt);
+                bt.start();
+            } catch (IOException e) {
+                refused = e.getMessage();
+            }
+        }
+        outputs();
+    }
+
     private void mute(int id) {
         // Never silence an app that cannot be captured: nothing would be heard anywhere.
         if (blocked || muted.containsKey(id)) return;
@@ -366,7 +421,7 @@ public final class Session extends Service {
         for (AudioPlaybackConfiguration c : getSystemService(AudioManager.class).getActivePlaybackConfigurations()) {
             if (c.getAudioAttributes().getUsage() == AudioAttributes.USAGE_MEDIA) others++;
         }
-        for (Local l : locals.values()) if (l.player != null) others--;
+        for (Local l : locals.values()) if (l.player != null && l.sink == null) others--;
         if (hearing() || others <= 0) silentSince = Ws.now();
         blocked = others > 0 && Ws.now() - silentSince > 8000;
         if (blocked) {
@@ -381,10 +436,10 @@ public final class Session extends Service {
             Server.thread("find", this::find);
         }
         int playing = 0;
-        for (Local l : locals.values()) if (l.player != null) playing++;
+        for (Local l : locals.values()) if (l.player != null && l.sink == null) playing++;
         for (Local l : locals.values()) {
             // Android may not play on two outputs at once. Two copies on one speaker would sound awful.
-            if (l.player == null || playing < 2 || !l.speaker.astray()) continue;
+            if (l.player == null || l.sink != null || playing < 2 || !l.speaker.astray()) continue;
             l.on = false;
             playing--;
             main.post(() -> android.widget.Toast.makeText(this, l.name + " cannot play at the same time on this phone.",
@@ -411,7 +466,7 @@ public final class Session extends Service {
         boolean lost = false;
         for (Iterator<Local> i = locals.values().iterator(); i.hasNext(); ) {
             Local l = i.next();
-            if (found.containsKey(l.device.getId())) continue;
+            if (l.sink == null ? found.containsKey(l.device.getId()) : bt != null && bt.sinks.contains(l.sink)) continue;
             if (l.player != null) l.player.close();
             i.remove();
             lost |= l.on;
@@ -426,16 +481,29 @@ public final class Session extends Service {
             l.on = d.getId() == best;
             locals.put(d.getId(), l);
         }
+        if (bt != null) {
+            for (Bt.Sink s : bt.sinks) {
+                boolean known = false;
+                for (Local l : locals.values()) known |= l.sink == s;
+                if (known) continue;
+                Local l = new Local();
+                l.sink = s;
+                l.name = s.name;
+                // Whoever adds a speaker wants to hear it along with the others.
+                l.on = l.chosen = true;
+                locals.put(SINKS + sinks++, l);
+            }
+        }
         boolean any = false;
         for (Local l : locals.values()) any |= l.on;
         // Fall back when a speaker disconnects, but respect all outputs being switched off by hand.
         if (!any && lost && locals.containsKey(best)) locals.get(best).on = true;
         List<Player> active = new ArrayList<>();
         for (Local l : locals.values()) {
-            boolean want = l.on && synced();
+            boolean want = l.on && synced() && l.ready();
             if (want && l.player == null) {
-                l.speaker = new Speaker(l.device);
-                l.player = new Player(l.speaker);
+                l.speaker = l.sink == null ? new Speaker(l.device) : null;
+                l.player = new Player(l.sink == null ? l.speaker : l.sink);
                 l.player.volume(l.volume);
                 l.player.trim(l.trim);
                 l.player.start();
@@ -569,6 +637,7 @@ public final class Session extends Service {
             }
         }
         for (Player p : players) p.close();
+        if (bt != null) bt.close();
         for (Muted e : muted.values()) e.release();
         if (server != null) {
             Server s = server;
