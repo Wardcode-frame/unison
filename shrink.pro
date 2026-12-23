@@ -1,0 +1,5 @@
+-keep public class unison.Main { <init>(); }
+-keep public class unison.Session { <init>(); }
+-allowaccessmodification
+-repackageclasses ''
+-overloadaggressively

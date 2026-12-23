@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Unison</title>
+<style>
+:root{color-scheme:light dark;font:18px/1.5 system-ui}
+body{min-height:90vh;margin:auto;padding:16px;max-width:320px;display:grid;align-content:center;gap:24px;text-align:center}
+h1,p{margin:0}
+a{color:inherit}
+button{font:600 24px system-ui;padding:24px;border:0;border-radius:20px;background:CanvasText;color:Canvas}
+input{width:100%;height:44px;margin:0;accent-color:CanvasText}
+</style>
+<h1>Unison</h1>
+<p id="msg" role="status">Tap Start to play here.</p>
+<button id="btn">Start</button>
+<a id="app" hidden>Open in the app to keep playing with the screen off</a>
+<label id="box" hidden>Volume<input id="vol" type="range" value="100"></label>
+<script>
+// Pure sync maths, checked by test/web.mjs. Times in ms, positions in frames.
+const K = 16 // input frames kept from the last packet for the resampler
+
+// Host clock minus ours, from the quickest of the last 60 pings.
+function clock(w, sent, host, got) {
+  const best = () => w.reduce((a, b) => b.rtt <= a.rtt ? b : a)
+  const rtt = got - sent, offset = host - (sent + got) / 2
+  // Pings that disagree by more than their round trips allow mean a clock jumped (sleep)
+  if (w[0] && Math.abs(offset - best().offset) > (rtt + best().rtt) / 2 + 5) w.length = 0
+  w.push({ rtt, offset })
+  if (w.length > 60) w.shift()
+  return best().offset
+}
+
+// Our time when context time 0 is heard. Only Chrome's timestamp includes output latency.
+function heard(ctxTime, now, stamp, latency, chrome) {
+  const a = stamp.performanceTime - stamp.contextTime * 1e3, b = now - ctxTime * 1e3
+  return a - b > -100 && a - b < 1e3 ? a + (chrome ? 0 : latency) : b + latency
+}
+
+const median = w => [...w].sort((a, b) => a - b)[w.length >> 1]
+
+// Fit a packet due at host time t after output frame s.n, reading input from s.p at speed s.v.
+// Frame 0 is heard at host time `zero`; frames before `min` are gone. Returns frames to play.
+function place(s, seq, t, len, zero, rate, min) {
+  let { n, p } = s
+  s.jump = seq != s.seq + 1 || n < min
+  if (s.jump) n = Math.max(n, min), p = K
+  s.err = n / rate * 1e3 + zero - t - (p - K) / 48 // positive is late
+  if (s.jump ||= Math.abs(s.err) > 60) {
+    if (s.err < 0) n -= Math.round(s.err * rate / 1e3)
+    else p += s.err * 48
+    s.err = 0
+  }
+  s.v = 48e3 / rate * (1 + Math.max(-.005, Math.min(.005, s.err / 2e3)))
+  const count = Math.ceil((K + len - 8 - p) / s.v)
+  s.seq = NaN
+  if (count < (s.jump ? rate / 80 : 1) || n > min + 2 * rate) return 0
+  Object.assign(s, { seq, n, p })
+  return count
+}
+
+// 16-tap windowed sinc, interleaved stereo in
+function resample(x, p, v, left, right) {
+  for (let i = 0; i < left.length; i++) {
+    const q = p + i * v, j = Math.floor(q), f = q - j
+    let l = 0, r = 0
+    if (f < 1e-6) l = x[2 * j], r = x[2 * j + 1]
+    else for (let k = -7, g = Math.sin(Math.PI * f) / Math.PI; k < 9; k++, g = -g) {
+      const d = f - k, c = -g / d * (1 - d * d / 64) ** 2
+      l += c * x[2 * (j + k)]
+      r += c * x[2 * (j + k) + 1]
+    }
+    left[i] = l
+    right[i] = r
+  }
+}
+</script>
+<script>
+const $ = id => document.getElementById(id), now = () => performance.now(), ua = navigator.userAgent
+const s = {}
+// The host lists devices, and remembers their volume and trim, by name
+let name = (/iPhone|iPad|Android|Mac|Windows|Linux/.exec(ua) || 'Browser') + ' ' + (Math.random() * 90 + 10 | 0)
+try { name = localStorage.name ||= name } catch { }
+let on, ws, live, last, ctx, fade, gain, offset, pings, maps, tail, paused, trim = 0, sent = 0
+
+const say = (text, label = 'Stop') => { $('msg').textContent = text; $('btn').textContent = label }
+const state = text => { on = text; paused || say(text) }
+const send = m => ws.readyState == 1 && ws.send(m)
+const ping = () => send('p ' + now())
+const volume = () => gain.gain.setTargetAtTime(($('vol').value / 100) ** 2, ctx.currentTime, .02)
+
+function start() {
+  if (navigator.audioSession) navigator.audioSession.type = 'playback' // iOS: ignore the mute switch
+  const c = ctx = new AudioContext({ latencyHint: 'playback' })
+  gain = c.createGain()
+  gain.connect(c.destination)
+  volume()
+  const reset = () => { // also drops audio queued before a pause
+    fade?.disconnect()
+    fade = c.createGain()
+    fade.connect(gain)
+    s.n = 0
+    maps = []
+    tail = new Float32Array(2 * K)
+  }
+  reset()
+  paused = false
+  c.onstatechange = () => {
+    if (c != ctx) return
+    reset()
+    paused = c.state != 'running'
+    paused ? say('Paused by this device.', 'Resume') : say(on)
+  }
+  c.resume()
+  state('Connecting…')
+  connect()
+}
+
+function stop(text) {
+  const c = ctx
+  on = ctx = ws.onclose = ws.onmessage = null
+  ws.close()
+  gain.gain.setTargetAtTime(0, c.currentTime, .02)
+  setTimeout(() => c.close(), 200)
+  $('box').hidden = true
+  say(text, 'Start')
+}
+
+function connect() {
+  if (ws) ws.onclose = ws.onmessage = null, ws.close()
+  pings = []
+  live = 0
+  last = now()
+  s.seq = NaN
+  ws = new WebSocket(`ws://${location.host}/ws?k=${location.hash.slice(1)}&n=${encodeURIComponent(name)}`)
+  ws.binaryType = 'arraybuffer'
+  ws.onopen = ping
+  ws.onclose = () => { last = now(); state('Reconnecting…') }
+  ws.onmessage = ({ data }) => {
+    if (data.byteLength) return play(data)
+    const [type, a, b] = data.split(' ')
+    if (type == 'P') offset = clock(pings, +a, +b, last = now()), live = 1, pings.length < 5 && ping()
+    if (type == 'k') history.replaceState(0, '', '#' + a) // reconnects and reloads skip Allow
+    if (type == 'd') trim = +a
+    if (type == 'v') $('vol').value = a, volume()
+    if (a == 'ok') $('box').hidden = false, state('Playing in sync. Keep this page open.')
+    if (a == 'wait') state(`On the host phone, tap Allow for “${name}”.`)
+    if (a == 'full') stop('Five devices are already linked.')
+    if (a == 'no') stop('Removed by the host.')
+  }
+}
+
+function play(data) {
+  const head = new DataView(data), len = head.getUint16(2, true), rate = ctx.sampleRate
+  if (head.getUint8(0) != 1 || ctx.state != 'running') return
+  const t = ctx.currentTime, latency = (ctx.outputLatency || ctx.baseLatency || 0) * 1e3
+  maps.push(heard(t, now(), ctx.getOutputTimestamp?.() || {}, latency, /Chrome/.test(ua)))
+  if (maps.length > 50) maps.shift()
+  const x = new Float32Array(2 * (K + len))
+  x.set(tail)
+  new Int16Array(data, 16, 2 * len).forEach((v, i) => x[2 * K + i] = v / 32768)
+  tail = x.slice(2 * len)
+  // Output timestamps take about 100 ms to settle after a start
+  if (maps.length < 25 || pings.length < 5) return s.seq = NaN
+
+  const count = place(s, head.getUint32(4, true), head.getFloat64(8, true) + trim, len,
+    median(maps) + offset, rate, Math.ceil((t + .05) * rate))
+  if (!count) return
+  const buffer = ctx.createBuffer(2, count, rate), source = ctx.createBufferSource()
+  resample(x, s.p, s.v, buffer.getChannelData(0), buffer.getChannelData(1))
+  source.buffer = buffer
+  source.connect(fade)
+  const from = s.n / rate, to = (s.n += count) / rate, g = fade.gain
+  s.p += count * s.v - len
+  source.start(from)
+  // Always end in a 5 ms fade, cancelled if the next packet follows on, so no gap clicks
+  if (s.jump) g.setValueAtTime(0, from), g.linearRampToValueAtTime(1, from + .005)
+  else g.cancelScheduledValues(from - .006)
+  g.setValueAtTime(1, to - .005)
+  g.linearRampToValueAtTime(0, to)
+  if (now() - sent > 1e3) sent = now(), send('e ' + s.err.toFixed(1))
+}
+
+setInterval(() => {
+  if (!on) return
+  const quiet = now() - last
+  if (ws.readyState > 1 ? quiet > 1e3 : quiet > 5e3 && (live || !ws.readyState)) state('Reconnecting…'), connect()
+  ping()
+}, 250)
+// On Android the app is better: it plays with the screen off. Without it, this downloads it.
+if (/Android/.test(ua)) $('app').hidden = false, $('app').href = `intent://${location.host}/${location.hash.slice(1)}#Intent;scheme=unison;package=io.github.wardcode.unison;S.browser_fallback_url=${encodeURIComponent('https://github.com/Wardcode-frame/unison/releases/latest/download/unison.apk')};end`
+$('btn').onclick = () => !on ? start() : paused ? ctx.resume() : stop('Stopped.')
+$('vol').oninput = () => { volume(); send('v ' + $('vol').value) }
+onhashchange = () => location.reload()
+</script>
+</html>

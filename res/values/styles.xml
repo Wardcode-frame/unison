@@ -1,0 +1,15 @@
+<resources>
+    <color name="logo">#4F46E5</color>
+    <color name="ink">#4F46E5</color>
+    <style name="App" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/ink</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@color/back</item>
+    </style>
+    <color name="back">#F6F6FB</color>
+    <color name="card">#FFFFFF</color>
+    <color name="text">#17171F</color>
+    <color name="dim">#5C5C6B</color>
+</resources>
