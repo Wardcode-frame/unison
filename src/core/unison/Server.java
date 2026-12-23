@@ -333,9 +333,10 @@ final class Server implements Closeable {
         }
     }
 
-    static void thread(String name, Runnable r) {
+    static Thread thread(String name, Runnable r) {
         Thread t = new Thread(r, name);
         t.setDaemon(true);
         t.start();
+        return t;
     }
 }
