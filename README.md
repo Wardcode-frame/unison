@@ -1,6 +1,6 @@
 # Unison
 
-Play one phone's music on up to 5 more devices at once, in sync, each with its own volume.
+Play one phone's music on several speakers at once, in sync, each with its own volume.
 
 ## Install
 
@@ -16,15 +16,18 @@ Then open the file and tap **Install**. Android warns about any app from outside
 
 ## Use
 
-1. Connect each Bluetooth speaker to its own phone, tablet or laptop, all on the same Wi-Fi or hotspot.
-2. On the phone with the music, open Unison and tap **Share music**.
-3. Scan the code with the other devices. No app needed there, but on Android it lets the screen turn off.
-4. Play your music.
+Open Unison, tap **Share music**, then play your music.
+
+**With one phone:** switch on any mix of the phone's speaker, one Bluetooth speaker and a USB-C or wired output.
+
+**With more devices, up to 5:** connect each extra Bluetooth speaker to its own phone, tablet or laptop on the same
+Wi-Fi or hotspot. Tap **Add another phone, tablet or laptop** and scan the code with it. No app needed there, but on
+Android it lets the screen turn off.
 
 ## Good to know
 
-- **One Bluetooth device per phone.** Android does not let apps play to two at once. With LE Audio
-  headphones, try *Audio sharing* in the Bluetooth settings.
+- **One regular Bluetooth speaker per phone.** Android sends music to only one, and blocks apps from reaching
+  a second. LE Audio devices are the exception: turn on *Audio sharing* in the Bluetooth settings.
 - **Music apps:** works with YouTube Music, YouTube and any player that allows audio capture. Spotify and
   Chrome block it, and Unison tells you when that happens.
 - **Hear an echo?** Some speakers hide their delay. Tap − or + under that device.

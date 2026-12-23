@@ -25,6 +25,8 @@ public final class Main extends Activity {
     private final Map<String, NsdServiceInfo> hosts = new TreeMap<>();
     private NsdManager.DiscoveryListener search;
     private String note;
+    /** Whether the link code is showing. */
+    private boolean linking;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -49,7 +51,7 @@ public final class Main extends Activity {
         Uri u = i.getData();
         if (u == null || u.getHost() == null || u.getPort() < 0) return;
         String key = u.getLastPathSegment();
-        if (Session.now != null) stopService(new Intent(this, Session.class));
+        if (Session.now != null) Session.now.quit();
         // Let the old session finish before the new one starts.
         page.postDelayed(() -> join(u.getHost(), u.getPort(), key == null ? "" : key, "your other phone"), 200);
     }
@@ -204,8 +206,9 @@ public final class Main extends Activity {
     }
 
     private void idle() {
+        linking = false;
         text(page, "Unison", 34, R.color.text, true);
-        text(page, "One song, up to five more devices, each with its own volume.", 16, R.color.dim, false);
+        text(page, "One song on several speakers, each with its own volume.", 16, R.color.dim, false);
         String message = note != null ? note : Session.ended;
         if (message != null) text(card(), message, 15, R.color.text, false);
 
@@ -231,7 +234,7 @@ public final class Main extends Activity {
         text(page, s.blocked ? "This app does not let other apps hear its sound. Try another music app."
                 : !s.hearing() ? "Now play something in your music app."
                 : s.synced() ? "Music is playing in sync."
-                : "Linked devices are playing. To bring this phone in sync too, close your music app and open it again.",
+                : "Finding your music app… If this stays, close that app and open it again.",
                 16, R.color.dim, false);
 
         for (Server.Peer p : peers) {
@@ -245,9 +248,59 @@ public final class Main extends Activity {
             button(row, "Not now", false, v -> p.remove());
         }
 
+        if (s.synced()) {
+            for (Session.Local l : s.locals.values()) {
+                LinearLayout c = card();
+                Switch on = new Switch(this);
+                on.setText(l.name);
+                on.setTextSize(18);
+                on.setTypeface(Typeface.DEFAULT_BOLD);
+                on.setTextColor(getColor(R.color.text));
+                on.setMinHeight(dp(48));
+                on.setChecked(l.on);
+                on.setOnCheckedChangeListener((v, checked) -> {
+                    l.on = l.chosen = checked;
+                    s.outputs();
+                });
+                c.addView(on);
+                if (!l.on) continue;
+                slider(c, l.name, () -> l.volume, v -> {
+                    l.volume = v;
+                    if (l.player != null) l.player.volume(v);
+                });
+                trim(c, l.name, () -> l.trim, v -> {
+                    l.trim = Server.clamp(v, -250, 250);
+                    if (l.player != null) l.player.trim(l.trim);
+                    render();
+                });
+            }
+            button(page, "Bluetooth settings", false, v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
+            text(page, "Android plays to one regular Bluetooth speaker at a time. For two or more LE Audio devices, "
+                    + "turn on Audio sharing there.", 13, R.color.dim, false);
+        }
+
         int linked = 0;
         for (Server.Peer p : peers) if (p.allowed) linked++;
-        if (linked < Server.MAX) {
+        for (Server.Peer p : peers) {
+            if (!p.allowed) continue;
+            LinearLayout c = card();
+            LinearLayout row = row(c);
+            TextView name = text(row, p.name, 18, R.color.text, true);
+            name.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+            small(row, "✕", "Remove " + p.name, v -> p.remove());
+            TextView status = text(c, "", 13, R.color.dim, false);
+            live.add(() -> status.setText(Double.isNaN(p.error) ? "Linked" : Math.abs(p.error) < 5 ? "In sync" : "Syncing…"));
+            slider(c, p.name, () -> p.volume, p::volume);
+            trim(c, p.name, () -> p.trim, p::trim);
+        }
+
+        if (linked < Server.MAX && !linking) {
+            button(page, "Add another phone, tablet or laptop", false, v -> {
+                linking = true;
+                redraw();
+                page.post(() -> ((ScrollView) page.getParent()).fullScroll(View.FOCUS_DOWN));
+            });
+        } else if (linked < Server.MAX) {
             LinearLayout c = card();
             text(c, linked == 0 ? "Link a device" : "Link another device", 20, R.color.text, true);
             if (address == null) {
@@ -267,47 +320,7 @@ public final class Main extends Activity {
             }
         }
 
-        for (Server.Peer p : peers) {
-            if (!p.allowed) continue;
-            LinearLayout c = card();
-            LinearLayout row = row(c);
-            TextView name = text(row, p.name, 18, R.color.text, true);
-            name.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-            small(row, "✕", "Remove " + p.name, v -> p.remove());
-            TextView status = text(c, "", 13, R.color.dim, false);
-            live.add(() -> status.setText(Double.isNaN(p.error) ? "Linked" : Math.abs(p.error) < 5 ? "In sync" : "Syncing…"));
-            slider(c, p.name, () -> p.volume, p::volume);
-            trim(c, p.name, () -> p.trim, p::trim);
-        }
-
-        if (s.synced()) {
-            for (Session.Local l : s.locals.values()) {
-                LinearLayout c = card();
-                Switch on = new Switch(this);
-                on.setText(l.name);
-                on.setTextSize(18);
-                on.setTypeface(Typeface.DEFAULT_BOLD);
-                on.setTextColor(getColor(R.color.text));
-                on.setMinHeight(dp(48));
-                on.setChecked(l.on);
-                on.setOnCheckedChangeListener((v, checked) -> {
-                    l.on = checked;
-                    s.outputs();
-                });
-                c.addView(on);
-                if (!l.on) continue;
-                slider(c, l.name, () -> l.volume, v -> {
-                    l.volume = v;
-                    if (l.player != null) l.player.volume(v);
-                });
-                trim(c, l.name, () -> l.trim, v -> {
-                    l.trim = Server.clamp(v, -250, 250);
-                    if (l.player != null) l.player.trim(l.trim);
-                    render();
-                });
-            }
-        }
-        button(page, "Stop sharing", false, v -> stopService(new Intent(this, Session.class)));
+        button(page, "Stop sharing", false, v -> s.quit());
     }
 
     private void joined(Session s) {
@@ -319,7 +332,7 @@ public final class Main extends Activity {
         text(c, "Volume", 18, R.color.text, true);
         slider(c, "this device", () -> s.volume, s::volume);
         button(c, "Bluetooth settings", false, v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
-        button(page, "Stop", false, v -> stopService(new Intent(this, Session.class)));
+        button(page, "Stop", false, v -> s.quit());
     }
 
     // ---- Pieces ----

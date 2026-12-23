@@ -48,7 +48,8 @@ export KEY_PASS
 java -XX:TieredStopAtLevel=1 -jar "$tools/lib/apksigner.jar" sign --ks "$KEYSTORE" --ks-pass env:KEY_PASS \
   --min-sdk-version 26 --v1-signing-enabled false --v3-signing-enabled false --v4-signing-enabled false --out build/unison.apk build/aligned.apk
 
-unzip -v build/unison.apk | grep -q 'Stored.* resources.arsc$' && "$tools/zipalign" -c 4 build/unison.apk ||
+# No "grep -q" here: it can quit before unzip is done, which pipefail reports as a failure.
+unzip -v build/unison.apk | grep 'Stored.* resources.arsc$' > /dev/null && "$tools/zipalign" -c 4 build/unison.apk ||
   { echo "Android would refuse to install this app" >&2; exit 1; }
 "$tools/apksigner" verify --min-sdk-version 26 build/unison.apk
 

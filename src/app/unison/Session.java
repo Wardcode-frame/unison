@@ -25,7 +25,7 @@ public final class Session extends Service {
     static String ended;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private boolean queued;
+    private boolean queued, quitting;
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifi;
 
@@ -57,7 +57,8 @@ public final class Session extends Service {
     static final class Local {
         AudioDeviceInfo device;
         String name;
-        boolean on;
+        /** {@code chosen} means switched on by hand, so a new connection must not switch it off. */
+        boolean on, chosen;
         int volume = 80, trim;
         Player player;
         Speaker speaker;
@@ -81,7 +82,7 @@ public final class Session extends Service {
                     Build.VERSION.SDK_INT < 29 ? 0 : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             join(i.getStringExtra("host"), i.getIntExtra("port", 0), i.getStringExtra("key"), i.getStringExtra("name"));
         } else if (action.equals("stop") || fresh) {
-            stopSelf();
+            quit();
         }
         return START_NOT_STICKY;
     }
@@ -131,7 +132,14 @@ public final class Session extends Service {
     }
 
     private void fail(String why) {
+        if (quitting) return;
         ended = why;
+        stopSelf();
+    }
+
+    /** Stops because the user asked. Android then ends the capture too, which needs no explaining. */
+    void quit() {
+        quitting = true;
         stopSelf();
     }
 
@@ -409,7 +417,7 @@ public final class Session extends Service {
             lost |= l.on;
         }
         // A newly connected output takes over, as it would without Unison.
-        if (best != 0 && !locals.containsKey(best)) for (Local l : locals.values()) l.on = false;
+        if (best != 0 && !locals.containsKey(best)) for (Local l : locals.values()) l.on = l.chosen;
         for (AudioDeviceInfo d : found.values()) {
             if (locals.containsKey(d.getId())) continue;
             Local l = new Local();
@@ -455,8 +463,8 @@ public final class Session extends Service {
             case AudioDeviceInfo.TYPE_HEARING_AID:
             case 26: // BLE headset
             case 27: // BLE speaker
-            case 30: // BLE broadcast
             case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP: return 5;
+            case 30: return 6; // Audio sharing: every LE Audio device at once
             default: return -1;
         }
     }
@@ -541,6 +549,7 @@ public final class Session extends Service {
     }
 
     @Override public void onDestroy() {
+        quitting = true;
         if (now == this) now = null;
         main.removeCallbacksAndMessages(null);
         AudioRecord r = record;
