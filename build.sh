@@ -35,7 +35,8 @@ java -XX:TieredStopAtLevel=1 -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --r
   --lib "$platform" --pg-conf shrink.pro --output build/dex @build/classes.txt
 "$tools/aapt2" optimize --collapse-resource-names --shorten-resource-paths -o build/small.zip build/app.zip
 unzip -q build/small.zip -d build/dex
-(cd build/dex && zip -q -r -9 -X -D -n .arsc ../packed.zip .)
+# Android 11 and later refuse to install an app whose resource table is compressed.
+(cd build/dex && zip -q -0 -X ../packed.zip resources.arsc && zip -q -r -9 -X -D ../packed.zip . -x resources.arsc)
 "$tools/zipalign" -f 4 build/packed.zip build/aligned.apk
 
 if [ -z "${KEYSTORE:-}" ]; then
@@ -46,6 +47,10 @@ fi
 export KEY_PASS
 java -XX:TieredStopAtLevel=1 -jar "$tools/lib/apksigner.jar" sign --ks "$KEYSTORE" --ks-pass env:KEY_PASS \
   --min-sdk-version 26 --v1-signing-enabled false --v3-signing-enabled false --v4-signing-enabled false --out build/unison.apk build/aligned.apk
+
+unzip -v build/unison.apk | grep -q 'Stored.* resources.arsc$' && "$tools/zipalign" -c 4 build/unison.apk ||
+  { echo "Android would refuse to install this app" >&2; exit 1; }
+"$tools/apksigner" verify --min-sdk-version 26 build/unison.apk
 
 if [ "${1:-}" = test ]; then wait $java_test; wait $web_test; fi
 echo "build/unison.apk: $(wc -c < build/unison.apk | tr -d ' ') bytes"
