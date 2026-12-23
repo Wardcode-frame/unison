@@ -41,3 +41,10 @@ After `s full`, `s no` or `s end` the host closes the socket and the receiver mu
 Packets are sent about 700 ms before they should be heard. A receiver estimates the clock
 offset from the ping with the lowest round trip, subtracts its own output latency, and holds
 sync by resampling by at most 0.5 %. Errors above 60 ms are fixed with a jump.
+
+# Bluetooth speakers on a USB adapter
+
+This part is ordinary Bluetooth, spoken by Unison itself because Android's own stack plays to one speaker only.
+`Usb.java` moves HCI packets over Android's USB host API, with no root. `Bt.java` does pairing, L2CAP, the SDP answer
+and AVDTP. `Sbc.java` encodes 48 kHz joint stereo at bitpool 51, or 35 with more than two speakers, and lower when a
+link cannot keep up. Each speaker is delayed by what it reports, or 200 ms if it reports nothing.

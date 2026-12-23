@@ -1,0 +1,1019 @@
+package unison;
+
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.BooleanSupplier;
+
+/**
+ * A small Bluetooth stack for a plug-in USB adapter. Android sends music to only one regular Bluetooth
+ * speaker; with a radio of its own, Unison can play to several. It does just what that takes: find,
+ * pair (HCI), open channels (L2CAP) and stream (AVDTP, the transport below A2DP).
+ *
+ * <p>The adapter's reader thread calls {@link #event} and {@link #data} and must never wait. Everything
+ * that waits for an answer runs on {@link #work}, one step at a time, as adapters expect.
+ */
+final class Bt {
+    /** More than this is too much for one adapter's radio. */
+    static final int MAX = 4;
+    /** How long a speaker holds sound before playing it, when it does not say. */
+    private static final double DELAY = 200;
+    private static final int SDP = 1, AVDTP = 25, PAGE = 0x0405, PAIR = 0x0411, ENCRYPT = 0x0413;
+
+    /** The adapter itself. Each call hands over one whole packet. */
+    interface Port {
+        void command(byte[] packet) throws IOException;
+        void data(byte[] packet) throws IOException;
+        /** The file that common Realtek adapters need on every start. */
+        byte[] firmware() throws IOException;
+        void close();
+    }
+
+    enum State {OFF, CONNECTING, READY}
+
+    private final Port port;
+    private final Runnable changed;
+    private final ScheduledExecutorService work = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "bluetooth");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** Speakers to keep connected, and those found by the latest scan. */
+    final List<Sink> sinks = new CopyOnWriteArrayList<>(), found = new CopyOnWriteArrayList<>();
+    volatile boolean ready, scanning;
+    /** Why the adapter cannot be used, or null. */
+    volatile String problem;
+
+    // Guarded by this.
+    private volatile boolean gone;
+    private boolean inquiring;
+    private final ArrayDeque<byte[]> commands = new ArrayDeque<>();
+    private int slots = 1, asked;
+    private byte[] answer;
+    private int room = 27, buffers = 1, credits;
+    private int lastId;
+
+    /** @param saved what {@link #save} returned earlier, or "" */
+    Bt(Port port, String saved, Runnable changed) {
+        this.port = port;
+        this.changed = changed;
+        for (String line : saved.split("\n")) {
+            String[] f = line.split(" ", 3);
+            if (f.length < 3 || f[0].length() != 12) continue;
+            Sink s = new Sink(bytes(f[0]), f[2]);
+            if (f[1].length() == 32) s.key = bytes(f[1]);
+            sinks.add(s);
+        }
+    }
+
+    /** The speakers and their pairing keys, one per line. */
+    String save() {
+        StringBuilder b = new StringBuilder();
+        for (Sink s : sinks) if (!s.forgotten) b.append(hex(s.address)).append(' ').append(s.key == null ? "-" : hex(s.key)).append(' ').append(s.name).append('\n');
+        return b.toString();
+    }
+
+    void start() {
+        submit(() -> {
+            try {
+                prepare();
+                ready = true;
+                for (Sink s : sinks) connect(s);
+            } catch (IOException e) {
+                if (!gone) problem = e.getMessage();
+            }
+            changed.run();
+        });
+    }
+
+    /** Looks for speakers in pairing mode for about ten seconds. */
+    void scan() {
+        if (!ready || scanning) return;
+        scanning = true;
+        found.clear();
+        submit(() -> {
+            try {
+                synchronized (this) {
+                    inquiring = true;
+                }
+                need(command(0x0401, 0x33, 0x8b, 0x9e, 8, 0));
+                pause(() -> !inquiring, 14000);
+                for (Sink s : found) {
+                    if (!s.name.isEmpty()) continue;
+                    s.named = false;
+                    command(0x0419, s.address, 2, 0, 0, 0);
+                    pause(() -> s.named, 6000);
+                }
+            } catch (IOException e) {
+                // Whatever was found so far still counts.
+            } finally {
+                scanning = false;
+                changed.run();
+            }
+        });
+        changed.run();
+    }
+
+    /** Pairs with a speaker that was found, and keeps it. */
+    void add(Sink s) {
+        if (sinks.size() >= MAX || !found.remove(s)) return;
+        sinks.add(s);
+        // Searching and connecting at once would slow both down.
+        synchronized (this) {
+            if (inquiring) send(0x0402);
+            inquiring = false;
+            notifyAll();
+        }
+        connect(s);
+    }
+
+    void connect(Sink s) {
+        s.state = State.CONNECTING;
+        s.problem = null;
+        s.tries = 0;
+        submit(() -> open(s));
+        changed.run();
+    }
+
+    void remove(Sink s) {
+        remove(s, true);
+        changed.run();
+    }
+
+    private synchronized void remove(Sink s, boolean forget) {
+        s.state = State.OFF;
+        if (s.handle >= 0) drop(s);
+        else if (s.step == PAGE) send(0x0408, s.address);
+        // Its last events must still find it.
+        if (forget) s.forgotten = true;
+        if (forget && s.handle < 0) sinks.remove(s);
+    }
+
+    void close() {
+        for (Sink s : sinks) remove(s, false);
+        Thread t = new Thread(() -> {
+            pause(() -> {
+                for (Sink s : sinks) if (s.handle >= 0) return false;
+                return true;
+            }, 500);
+            gone(null);
+            port.close();
+        }, "bluetooth close");
+        t.start();
+    }
+
+    /** The adapter was unplugged or stopped working. */
+    void gone(String why) {
+        synchronized (this) {
+            if (gone) return;
+            gone = true;
+            ready = false;
+            problem = why;
+            for (Sink s : sinks) {
+                s.state = State.OFF;
+                s.clear(); // Nothing more goes to the adapter
+            }
+            notifyAll();
+        }
+        work.shutdown();
+        changed.run();
+    }
+
+    private void submit(Runnable r) {
+        try {
+            work.execute(r);
+        } catch (RejectedExecutionException e) {
+            // Already closed.
+        }
+    }
+
+    // ---- Commands (HCI) ----
+
+    private void prepare() throws IOException {
+        need(command(0x0c03));
+        byte[] v = need(command(0x1001));
+        if (v.length > 8 && word(v, 5) == 0x5d && v[8] >= (byte) 0x87 && v[8] <= (byte) 0x89) {
+            // A Realtek chip that has just been plugged in. Once its firmware runs, this is the file's version instead.
+            if (word(v, 7) != 0x8761 || word(v, 2) != 0xb) throw new IOException("This adapter's chip is not supported. Try one with an RTL8761B chip.");
+            patch();
+            need(command(0x0c03));
+        }
+        byte[] b = need(command(0x1005));
+        synchronized (this) {
+            room = word(b, 1);
+            credits = buffers = word(b, 4);
+        }
+        if (room == 0 || buffers == 0) throw new IOException("This adapter only supports Bluetooth Low Energy, which speakers do not use.");
+        // Old adapters lack some of these, and work without.
+        command(0x0c01, 0xff, 0xff, 0xfb, 0xff, 0x07, 0xf8, 0xbf, 0x3d); // hear about pairing
+        command(0x0c56, 1); // pair without a PIN
+        command(0x0c45, 2); // names in scan results
+        command(0x080f, 0, 0); // no power saving or role changes while streaming
+        command(0x0c24, 0x0c, 0x02, 0x5a); // be seen as a phone
+        command(0x0c13, Arrays.copyOf("Unison".getBytes("UTF-8"), 248));
+    }
+
+    /** Loads the part of Realtek's firmware file that fits this chip. */
+    private void patch() throws IOException {
+        int rom = need(command(0xfc6d))[1] + 1;
+        byte[] f = port.firmware();
+        int n = word(f, 12);
+        for (int i = 0; i < n; i++) {
+            if (word(f, 14 + i * 2) != rom) continue;
+            int size = word(f, 14 + n * 2 + i * 2), from = word(f, 14 + n * 4 + i * 4) | word(f, 16 + n * 4 + i * 4) << 16;
+            // The file's version replaces the last four bytes. A short standard configuration follows.
+            byte[] p = join(Arrays.copyOfRange(f, from, from + size - 4), Arrays.copyOfRange(f, 8, 12), 0x55, 0xab, 0x23, 0x87, 0, 0);
+            for (int at = 0, index = 0; at < p.length; at += 252, index = index == 0x7f ? 1 : index + 1) {
+                int end = Math.min(at + 252, p.length);
+                need(command(0xfc20, index | (end == p.length ? 0x80 : 0), Arrays.copyOfRange(p, at, end)));
+            }
+            return;
+        }
+        throw new IOException("This adapter's chip is not supported. Try one with an RTL8761B chip.");
+    }
+
+    /** Sends a command and waits for its answer, which starts with a status byte. Only on {@link #work}. */
+    private synchronized byte[] command(int op, Object... params) throws IOException {
+        asked = op;
+        answer = null;
+        send(op, params);
+        if (!pause(() -> answer != null, 5000)) throw new IOException("The adapter does not answer. Unplug it and plug it in again.");
+        return answer;
+    }
+
+    private static byte[] need(byte[] answer) throws IOException {
+        if (answer[0] != 0) throw new IOException("The adapter refused (" + answer[0] + "). Unplug it and plug it in again.");
+        return answer;
+    }
+
+    private synchronized void send(int op, Object... params) {
+        byte[] p = join(params);
+        commands.add(join(op, op >> 8, p.length, p));
+        flush();
+    }
+
+    private void flush() {
+        try {
+            while (slots > 0 && !commands.isEmpty()) {
+                slots--;
+                port.command(commands.poll());
+            }
+        } catch (IOException e) {
+            // The reader notices too, and reports it.
+        }
+    }
+
+    /** Waits for something the reader thread will bring about. False if it took too long. */
+    private synchronized boolean pause(BooleanSupplier ok, long ms) {
+        double end = Ws.now() + ms;
+        try {
+            while (!ok.getAsBoolean() && !gone) {
+                long left = (long) (end - Ws.now());
+                if (left <= 0) return false;
+                wait(left);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return ok.getAsBoolean();
+    }
+
+    /** One event from the adapter. */
+    void event(byte[] e) {
+        try {
+            handle(e);
+        } catch (RuntimeException broken) {
+            // Cut short or malformed. Nothing sensible can be done with it.
+        }
+    }
+
+    private synchronized void handle(byte[] e) {
+        Sink s;
+        switch (e[0] & 255) {
+            case 0x01: // Scan finished
+                inquiring = false;
+                break;
+            case 0x02: // Found, in three levels of detail
+            case 0x22:
+                int n = e[2];
+                for (int i = 0; i < n; i++) found(Arrays.copyOfRange(e, 3 + i * 6, 9 + i * 6), e[3 + n * (e[0] == 2 ? 9 : 8) + i * 3 + 1], "");
+                break;
+            case 0x2f:
+                String name = "";
+                for (int i = 17; i < e.length && e[i] != 0; i += (e[i] & 255) + 1) {
+                    if (e[i + 1] == 9 || e[i + 1] == 8 && name.isEmpty()) name = clean(e, i + 2, i + 1 + (e[i] & 255));
+                }
+                found(Arrays.copyOfRange(e, 3, 9), e[12], name);
+                break;
+            case 0x03: // Connected, or not
+                s = sink(e, 5);
+                if (s == null) break;
+                if (s.step == PAGE) s.status = e[2] & 255;
+                if (e[2] == 0) s.handle = word(e, 3);
+                break;
+            case 0x05: // Disconnected
+                s = sink(word(e, 3));
+                if (s != null) lost(s, e[5] & 255);
+                break;
+            case 0x06: // Paired, or not
+                s = sink(word(e, 3));
+                if (s != null && s.step == PAIR) s.status = e[2] & 255;
+                break;
+            case 0x07: // Name
+                for (Sink f : found) {
+                    if (!Arrays.equals(f.address, Arrays.copyOfRange(e, 3, 9))) continue;
+                    f.named = true;
+                    if (e[2] == 0) f.name = clean(e, 9, e.length);
+                    changed.run();
+                }
+                break;
+            case 0x08: // Encrypted, or not
+                s = sink(word(e, 3));
+                if (s == null) break;
+                s.secret = e[2] == 0 && e[5] != 0;
+                if (s.step == ENCRYPT) s.status = s.secret ? 0 : e[2] == 0 ? 0x25 : e[2] & 255;
+                break;
+            case 0x0e: // A command is done
+                slots = e[2];
+                if (word(e, 3) == asked) answer = e.length > 5 ? Arrays.copyOfRange(e, 5, e.length) : new byte[1];
+                flush();
+                break;
+            case 0x0f: // A command is under way, or was refused
+                slots = e[3];
+                if (word(e, 4) == asked) answer = new byte[] {e[2]};
+                flush();
+                break;
+            case 0x13: // Packets left the adapter
+                for (int i = 0; i < e[2]; i++) {
+                    s = sink(word(e, 3 + i * 4));
+                    if (s == null) continue;
+                    int done = Math.min(word(e, 5 + i * 4), s.flying);
+                    s.flying -= done;
+                    credits += done;
+                }
+                pump();
+                break;
+            case 0x16: // A speaker from before 2007 asks for a PIN, which is always this
+                send(0x040d, Arrays.copyOfRange(e, 2, 8), 4, Arrays.copyOf(new byte[] {'0', '0', '0', '0'}, 16));
+                break;
+            case 0x17: // Known from before?
+                s = sink(e, 2);
+                if (s != null && s.key != null) send(0x040b, s.address, s.key);
+                else send(0x040c, Arrays.copyOfRange(e, 2, 8));
+                break;
+            case 0x18: // The key for next time
+                s = sink(e, 2);
+                if (s == null) break;
+                s.key = Arrays.copyOfRange(e, 8, 24);
+                changed.run();
+                break;
+            case 0x31: // No screen or buttons, so nobody has to compare numbers
+                send(0x042b, Arrays.copyOfRange(e, 2, 8), 3, 0, 4);
+                break;
+            case 0x33:
+                send(0x042c, Arrays.copyOfRange(e, 2, 8));
+                break;
+            default:
+        }
+        notifyAll();
+    }
+
+    private void found(byte[] address, int major, String name) {
+        if ((major & 31) != 4 || sink(address, 0) != null) return; // Only things that play sound
+        for (Sink f : found) {
+            if (!Arrays.equals(f.address, address)) continue;
+            if (f.name.isEmpty()) f.name = name;
+            return;
+        }
+        found.add(new Sink(address, name));
+        changed.run();
+    }
+
+    private Sink sink(byte[] b, int at) {
+        for (Sink s : sinks) if (Arrays.equals(s.address, Arrays.copyOfRange(b, at, at + 6))) return s;
+        return null;
+    }
+
+    private Sink sink(int handle) {
+        for (Sink s : sinks) if (s.handle == (handle & 0xfff)) return s;
+        return null;
+    }
+
+    private void lost(Sink s, int why) {
+        credits += s.flying;
+        boolean was = s.state == State.READY;
+        s.clear();
+        if (s.forgotten) sinks.remove(s);
+        s.status = why;
+        if (was) {
+            s.state = State.CONNECTING;
+            again(s);
+        }
+        changed.run();
+        pump();
+    }
+
+    /** Tries a few times to get a speaker back, but not forever: each try costs the others some radio time. */
+    private void again(Sink s) {
+        if (gone || s.tries >= 3) {
+            s.state = State.OFF;
+            return;
+        }
+        try {
+            work.schedule(() -> open(s), 2L << s.tries++, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException e) {
+            s.state = State.OFF;
+        }
+    }
+
+    // ---- Connecting ----
+
+    private void open(Sink s) {
+        if (gone || !sinks.contains(s) || s.state != State.CONNECTING) return;
+        try {
+            link(s);
+            stream(s);
+            synchronized (this) {
+                if (s.handle < 0) throw new IOException("The connection was lost.");
+                s.state = State.READY;
+                s.tries = 0;
+                s.problem = null;
+            }
+        } catch (IOException e) {
+            s.problem = e.getMessage();
+            synchronized (this) {
+                if (s.handle >= 0) {
+                    send(0x0406, s.handle, s.handle >> 8, 0x13);
+                    pause(() -> s.handle < 0, 3000);
+                }
+                if (s.tries > 0) again(s);
+                else s.state = State.OFF;
+            }
+        }
+        changed.run();
+    }
+
+    /** Connects, pairs if needed, and switches encryption on. */
+    private void link(Sink s) throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            synchronized (this) {
+                s.clear();
+                s.status = -1;
+                s.step = PAGE;
+            }
+            need(command(PAGE, s.address, 0x18, 0xcc, 2, 0, 0, 0, 0));
+            pause(() -> s.status >= 0, 12000);
+            if (s.handle < 0) {
+                s.step = 0;
+                throw new IOException("Not found. Turn the speaker on, and disconnect it from other phones.");
+            }
+            command(0x0c37, s.handle, s.handle >> 8, 0x40, 0x1f); // notice a lost speaker within 5 s
+            int result = secure(s, PAIR, s.handle, s.handle >> 8);
+            // Some speakers do this themselves.
+            if (result == 0 && !s.secret) result = secure(s, ENCRYPT, s.handle, s.handle >> 8, 1);
+            if (result == 0) return;
+            boolean forgotten = s.key != null && (result == 5 || result == 6);
+            if (forgotten) s.key = null;
+            if (s.handle >= 0) {
+                send(0x0406, s.handle, s.handle >> 8, 0x13);
+                pause(() -> s.handle < 0, 3000);
+            }
+            if (!forgotten || attempt > 0) throw new IOException("Could not pair. Put the speaker in pairing mode and try again.");
+        }
+    }
+
+    /** Runs one step of pairing and returns its result: 0 when it worked. */
+    private int secure(Sink s, int op, Object... params) throws IOException {
+        if (s.handle < 0) return s.status;
+        s.step = op;
+        s.status = -1;
+        int refused = command(op, params)[0];
+        if (refused != 0) return refused;
+        return pause(() -> s.status >= 0, 30000) ? s.status : -1;
+    }
+
+    /** Agrees on a format and opens the way for the music. */
+    private void stream(Sink s) throws IOException {
+        for (int i = 0; s.signal == null && i < 2; i++) {
+            Channel c = channel(s);
+            // Both sides may have tried at the same moment, in which case the speaker's own attempt counts.
+            if (c != null) s.signal = c;
+            else pause(() -> s.signal != null, 1000);
+        }
+        Channel signal = s.signal;
+        if (signal == null || !pause(() -> signal.open() || signal.refused, 5000) || signal.refused) throw new IOException("This does not seem to be a speaker.");
+        byte[] ends = ask(s, 1);
+        for (int i = 0; ends != null && i + 1 < ends.length; i += 2) {
+            // Audio, receiving, not in use.
+            if ((ends[i] & 2) != 0 || (ends[i + 1] & 0xf8) != 8) continue;
+            int end = ends[i] & 0xfc;
+            byte[] c = ask(s, 12, end);
+            if (c == null) c = ask(s, 2, end);
+            if (c == null) continue;
+            boolean usable = false, delays = false;
+            int least = 2, most = 53;
+            for (int k = 0; k + 1 < c.length; k += 2 + (c[k + 1] & 255)) {
+                if (c[k] == 8) delays = true;
+                if (c[k] != 7 || c[k + 1] < 6 || k + 7 >= c.length || c[k + 2] != 0 || c[k + 3] != 0) continue;
+                usable = (c[k + 4] & 0x11) == 0x11 && (c[k + 5] & 0x15) == 0x15;
+                least = Math.max(least, c[k + 6] & 255);
+                most = Math.min(most, c[k + 7] & 255);
+            }
+            if (!usable || most < least) continue;
+            byte[] format = {7, 6, 0, 0, 0x11, 0x15, (byte) least, (byte) most};
+            if (ask(s, 3, end, 4, 1, 0, format, delays ? new byte[] {8, 0} : new byte[0]) == null) continue;
+            if (ask(s, 6, end) == null) break;
+            Channel media = channel(s);
+            if (media == null) break;
+            s.end = end;
+            s.least = least;
+            s.most = s.pool = Math.max(least, Math.min(51, most));
+            s.media = media;
+            return;
+        }
+        throw new IOException("This speaker refused to play.");
+    }
+
+    // ---- Channels (L2CAP) ----
+
+    private static final class Channel {
+        final int psm, here;
+        int there, mtu = 672;
+        boolean accepted, agreed, refused;
+
+        Channel(int psm, int here) {
+            this.psm = psm;
+            this.here = here;
+        }
+
+        boolean open() {
+            return accepted && agreed && !refused;
+        }
+    }
+
+    private Channel channel(Sink s) {
+        Channel c;
+        synchronized (this) {
+            if (s.handle < 0) return null;
+            c = s.add(AVDTP);
+            signal(s, 2, id(), AVDTP, 0, c.here, 0);
+        }
+        if (pause(() -> c.open() || c.refused || s.handle < 0, 8000) && c.open()) return c;
+        synchronized (this) {
+            s.channels.remove(c.here);
+        }
+        return null;
+    }
+
+    private int id() {
+        return lastId = lastId % 250 + 1;
+    }
+
+    private void signal(Sink s, int code, int id, Object... params) {
+        byte[] p = join(params);
+        packet(s, 1, join(code, id, p.length, p.length >> 8, p));
+    }
+
+    /** One piece of data from the adapter. */
+    synchronized void data(byte[] d) {
+        try {
+            Sink s = sink(word(d, 0));
+            if (s == null) return;
+            if ((d[1] & 0x30) != 0x10) s.partial = new ByteArrayOutputStream();
+            if (s.partial == null) return;
+            s.partial.write(d, 4, d.length - 4);
+            byte[] p = s.partial.toByteArray();
+            if (p.length < 4 || p.length < 4 + word(p, 0)) return;
+            s.partial = null;
+            int cid = word(p, 2);
+            p = Arrays.copyOfRange(p, 4, 4 + word(p, 0));
+            if (cid == 1) {
+                for (int at = 0; at + 4 <= p.length; at += 4 + word(p, at + 2)) {
+                    control(s, p[at], p[at + 1], Arrays.copyOfRange(p, at + 4, at + 4 + word(p, at + 2)));
+                }
+            } else {
+                Channel c = s.channels.get(cid);
+                if (c != null && c.psm == SDP) describe(s, c, p);
+                else if (c != null && c != s.media) avdtp(s, c, p);
+            }
+        } catch (RuntimeException broken) {
+            // Cut short or malformed.
+        }
+        notifyAll();
+    }
+
+    private void control(Sink s, int code, int id, byte[] p) {
+        Channel c;
+        switch (code) {
+            case 2: // The speaker opens a channel
+                int psm = word(p, 0), there = word(p, 2);
+                if (psm != SDP && (psm != AVDTP || s.signal != null || s.opening())) {
+                    signal(s, 3, id, 0, 0, there, there >> 8, psm == AVDTP ? 4 : 2, 0, 0, 0);
+                    break;
+                }
+                c = s.add(psm);
+                c.there = there;
+                if (psm == AVDTP) s.signal = c;
+                signal(s, 3, id, c.here, 0, there, there >> 8, 0, 0, 0, 0);
+                configure(s, c);
+                break;
+            case 3: // Our channel was accepted, refused, or will take a moment
+                c = s.channels.get(word(p, 2));
+                if (c == null || word(p, 4) == 1) break;
+                if (word(p, 4) != 0) {
+                    c.refused = true;
+                    break;
+                }
+                c.there = word(p, 0);
+                configure(s, c);
+                break;
+            case 4: // How the speaker wants it
+                c = s.channels.get(word(p, 0));
+                if (c == null) break;
+                int result = 0;
+                byte[] instead = {};
+                for (int i = 4; i + 1 < p.length; i += 2 + (p[i + 1] & 255)) {
+                    if (p[i] == 1) c.mtu = word(p, i + 2);
+                    if (p[i] == 4 && p[i + 2] != 0) {
+                        result = 1;
+                        instead = new byte[] {4, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    } else if (p[i] > 7) { // Unknown. Negative ones may be ignored.
+                        result = 3;
+                        instead = new byte[] {p[i], 0};
+                    }
+                }
+                signal(s, 5, id, c.there, c.there >> 8, p[2] & 1, 0, result, 0, instead);
+                if (result == 0 && (p[2] & 1) == 0) c.agreed = true;
+                break;
+            case 5: // Our wishes were heard
+                c = s.channels.get(word(p, 0));
+                if (c == null) break;
+                if (word(p, 4) == 0) c.accepted = true;
+                else if (word(p, 4) != 4) c.refused = true;
+                break;
+            case 6: // The speaker closes a channel
+                signal(s, 7, id, p);
+                c = s.channels.remove(word(p, 0));
+                if (c == null) break;
+                c.refused = true;
+                if (c == s.signal || c == s.media) drop(s);
+                break;
+            case 8: // Are you there?
+                signal(s, 9, id, p);
+                break;
+            case 10: // What can you do?
+                if (p[0] == 2) signal(s, 11, id, 2, 0, 0, 0, 0, 0, 0, 0);
+                else if (p[0] == 3) signal(s, 11, id, 3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0);
+                else signal(s, 11, id, p[0], 0, 1, 0);
+                break;
+            default:
+        }
+    }
+
+    private void configure(Sink s, Channel c) {
+        signal(s, 4, id(), c.there, c.there >> 8, 0, 0, 1, 2, 672, 672 >> 8);
+    }
+
+    private void drop(Sink s) {
+        if (s.handle >= 0) send(0x0406, s.handle, s.handle >> 8, 0x13);
+    }
+
+    /** Queues one packet for a speaker, cut to the adapter's size. */
+    private synchronized void packet(Sink s, int cid, byte[] p) {
+        if (s.handle < 0) return;
+        p = join(p.length, p.length >> 8, cid, cid >> 8, p);
+        for (int at = 0; at < p.length; at += room) {
+            int n = Math.min(room, p.length - at);
+            s.queue.add(join(s.handle, s.handle >> 8 | (at == 0 ? 0x20 : 0x10), n, n >> 8, Arrays.copyOfRange(p, at, at + n)));
+        }
+        pump();
+    }
+
+    /** Hands packets to the adapter while it has room, in turns, so one bad link cannot starve the rest. */
+    private void pump() {
+        int links = 0;
+        for (Sink s : sinks) if (s.handle >= 0) links++;
+        int share = Math.max(2, buffers / Math.max(1, links));
+        try {
+            for (boolean any = true; any && credits > 0; ) {
+                any = false;
+                for (Sink s : sinks) {
+                    if (credits == 0 || s.flying >= share || s.queue.isEmpty()) continue;
+                    port.data(s.queue.poll());
+                    credits--;
+                    s.flying++;
+                    any = true;
+                }
+            }
+        } catch (IOException e) {
+            // The reader notices too, and reports it.
+        }
+    }
+
+    /** What this is: a source of music (A2DP), and nothing else. Each part starts with its number. */
+    private static final byte[][] RECORD = {
+        {0, 0, 10, 0, 1, 0, 1},
+        {0, 1, 0x35, 3, 0x19, 0x11, 0x0a},
+        {0, 4, 0x35, 16, 0x35, 6, 0x19, 1, 0, 9, 0, AVDTP, 0x35, 6, 0x19, 0, AVDTP, 9, 1, 3},
+        {0, 9, 0x35, 8, 0x35, 6, 0x19, 0x11, 0x0d, 9, 1, 3},
+        {3, 0x11, 9, 0, 1},
+    };
+
+    /** Answers a speaker that asks what this is (SDP). */
+    private void describe(Sink s, Channel c, byte[] q) {
+        // Which services it looks for, how much it can take, and which parts it wants.
+        int at = q[0] == 4 ? 9 : 7 + q[6], most = big(q, at);
+        boolean ours = q[0] == 4;
+        for (int i = 5; i + 2 < at; i++) {
+            int id = big(q, i + 1);
+            ours |= q[i] == 0x19 && (id == 0x110a || id == 0x110d || id == 0x0100 || id == AVDTP);
+        }
+        byte[] a;
+        if (q[0] == 2) {
+            a = ours ? new byte[] {0, 1, 0, 1, 0, 1, 0, 1, 0} : new byte[5];
+        } else {
+            byte[] list = {};
+            int end = at + 4 + q[at + 3];
+            for (byte[] part : RECORD) {
+                for (int i = at + 4; ours && i < end; i += q[i] == 10 ? 5 : 3) {
+                    int id = big(part, 0), from = big(q, i + 1);
+                    if (id < from || id > (q[i] == 10 ? big(q, i + 3) : from)) continue;
+                    list = join(list, 9, part);
+                    break;
+                }
+            }
+            if (q[0] == 4 || ours) list = join(0x35, list.length, list);
+            if (q[0] == 6) list = join(0x35, list.length, list);
+            // What does not fit follows when it asks again.
+            int from = q[end] == 0 ? 0 : q[end + 1], to = Math.min(list.length, from + most);
+            a = join(0, to - from, Arrays.copyOfRange(list, from, to), to < list.length ? new byte[] {1, (byte) to} : new byte[1]);
+        }
+        packet(s, c.there, join(q[0] + 1, q[1], q[2], a.length >> 8, a.length, a));
+    }
+
+    private static int big(byte[] b, int at) {
+        return (b[at] & 255) << 8 | b[at + 1] & 255;
+    }
+
+    // ---- Streams (AVDTP) ----
+
+    /** Asks a speaker something and waits for its answer, or null if it says no. */
+    private byte[] ask(Sink s, int what, Object... params) throws IOException {
+        synchronized (this) {
+            s.reply = null;
+            if (s.signal == null) throw new IOException("The connection was lost.");
+            s.waiting = tell(s, what, params);
+            if (!pause(() -> s.waiting < 0 || s.handle < 0, 6000)) return null;
+            if (s.handle < 0) throw new IOException("The connection was lost.");
+            return s.reply;
+        }
+    }
+
+    private int tell(Sink s, int what, Object... params) {
+        s.label = s.label + 0x10 & 0xf0;
+        packet(s, s.signal.there, join(s.label, what, join(params)));
+        return s.label | what << 8;
+    }
+
+    private void avdtp(Sink s, Channel c, byte[] p) {
+        int label = p[0] & 0xf0, type = p[0] & 3, what = p[1] & 0x3f;
+        if ((p[0] & 0x0c) != 0) return; // Split messages. None that matter here are long enough.
+        if (type != 0) {
+            if (s.waiting == (label | what << 8)) {
+                if (type == 2) s.reply = Arrays.copyOfRange(p, 2, p.length);
+                s.waiting = -1;
+            } else if (what == 7 && s.starting) {
+                s.starting = false;
+                s.streaming = type == 2;
+            }
+            return;
+        }
+        Object yes = new byte[0];
+        switch (what) {
+            case 1:
+                yes = new byte[] {(byte) (s.media == null ? 4 : 6), 0};
+                break;
+            case 2:
+            case 12:
+                yes = new byte[] {1, 0, 7, 6, 0, 0, 0x11, 0x15, 2, 53};
+                break;
+            case 3: // The format is being chosen from this side
+                packet(s, c.there, join(label | 3, what, 0, 0x13));
+                return;
+            case 7:
+                s.streaming = s.media != null;
+                break;
+            case 9: // It wants quiet, for a phone call perhaps, so leave it alone for a while
+                s.askedAt = Ws.now() + 10000;
+            case 8:
+            case 10:
+                s.streaming = false;
+                break;
+            case 13:
+                s.delay = Math.min(500, ((p[3] & 255) << 8 | p[4] & 255) / 10.);
+                break;
+            default:
+                packet(s, c.there, join(label | 1, what));
+                return;
+        }
+        packet(s, c.there, join(label | 2, what, yes));
+        if (what == 8 || what == 10) drop(s);
+    }
+
+    /** One speaker. As a {@link Player.Out} it plays whatever it is given while it is connected. */
+    final class Sink implements Player.Out {
+        final byte[] address;
+        volatile String name;
+        volatile State state = State.OFF;
+        /** What went wrong last, for the user, or null. */
+        volatile String problem;
+        volatile byte[] key;
+
+        // Guarded by Bt.this.
+        private volatile int handle = -1, status;
+        private volatile boolean forgotten;
+        private boolean named, secret, starting;
+        private int step, tries, flying, label, waiting = -1, end, least;
+        private byte[] reply;
+        private final Map<Integer, Channel> channels = new HashMap<>();
+        private Channel signal, media;
+        private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
+        private ByteArrayOutputStream partial;
+
+        // Playing. Only the player's thread touches the encoder.
+        private volatile boolean streaming;
+        private volatile double delay = DELAY, origin = Double.NaN;
+        private volatile long written;
+        private volatile float gain = 1;
+        private float level;
+        private volatile double askedAt;
+        private int most, pool, filled, frames, length, sequence, time, even;
+        private final Sbc sbc = new Sbc();
+        private final float[] block = new float[Sbc.FRAME * 2];
+        private final byte[] out = new byte[1100];
+        /** Packets the radio had no time for. */
+        volatile int dropped;
+
+        Sink(byte[] address, String name) {
+            this.address = address;
+            this.name = name;
+        }
+
+        private void clear() {
+            handle = -1;
+            flying = 0;
+            waiting = -1;
+            streaming = starting = secret = false;
+            delay = DELAY;
+            for (Channel c : channels.values()) c.refused = true;
+            channels.clear();
+            signal = media = null;
+            queue.clear();
+            partial = null;
+        }
+
+        private Channel add(int psm) {
+            int cid = 0x40;
+            while (channels.containsKey(cid)) cid++;
+            Channel c = new Channel(psm, cid);
+            channels.put(cid, c);
+            return c;
+        }
+
+        private boolean opening() {
+            for (Channel c : channels.values()) if (c.psm == AVDTP && !c.refused) return true;
+            return false;
+        }
+
+        @Override public void write(short[] pcm, int n) {
+            if (!streaming) {
+                origin = Double.NaN;
+                synchronized (Bt.this) {
+                    if (state == State.READY && signal != null && Ws.now() - askedAt > 1500) {
+                        askedAt = Ws.now();
+                        starting = true;
+                        tell(this, 7, end);
+                    }
+                }
+                rest(n / 48.);
+                return;
+            }
+            double now = Ws.now();
+            // The first sound, or the first after a hold-up too long for the speaker to bridge.
+            if (Double.isNaN(origin) || origin + written / 48. < now - 150) {
+                written = filled = frames = 0;
+                length = 13;
+                origin = now;
+            }
+            for (int i = 0; i < n; i++) {
+                level += Math.max(-.002f, Math.min(.002f, gain - level));
+                block[filled * 2] = pcm[i * 2] * level;
+                block[filled * 2 + 1] = pcm[i * 2 + 1] * level;
+                if (++filled == Sbc.FRAME) {
+                    filled = 0;
+                    encode();
+                }
+            }
+            written += n;
+            // Stay one packet ahead of real time, so each leaves just before its first sample is due.
+            rest(origin + written / 48. - Ws.now() - 20);
+        }
+
+        private void encode() {
+            Channel c = media;
+            if (c == null) { // Lost just now. The rest of this packet has nowhere to go.
+                frames = 0;
+                length = 13;
+                return;
+            }
+            if (frames == 0) even = pool; // One quality for a whole packet
+            length += sbc.encode(block, even, out, length);
+            // 1017 bytes fill the largest radio packet.
+            if (++frames < 15 && length + Sbc.length(even) <= Math.min(1017, c.mtu)) return;
+            byte[] head = join(0x80, 0x60, sequence >> 8, sequence, time >> 24, time >> 16, time >> 8, time, 0, 0, 0, 1, frames);
+            sequence++;
+            time += frames * Sbc.FRAME;
+            System.arraycopy(head, 0, out, 0, 13);
+            synchronized (Bt.this) {
+                if (c != media) {
+                    // Lost since.
+                } else if (queue.size() > 12) {
+                    // The radio cannot keep up: skip this one, and send a little less from now on.
+                    dropped++;
+                    pool = Math.max(Math.min(most, Math.max(24, least)), pool - 6);
+                } else {
+                    packet(this, c.there, Arrays.copyOf(out, length));
+                    int playing = 0;
+                    for (Sink s : sinks) if (s.streaming) playing++;
+                    if (playing > 2) pool = Math.max(least, Math.min(pool, 35));
+                    else if (sequence % 500 == 0) pool = Math.min(most, pool + 4);
+                }
+            }
+            frames = 0;
+            length = 13;
+        }
+
+        private void rest(double ms) {
+            if (ms <= 0) return;
+            try {
+                Thread.sleep((long) ms, (int) (ms % 1 * 999999));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        @Override public double next() {
+            double o = origin;
+            return streaming ? o + written / 48. + delay : Double.NaN;
+        }
+
+        @Override public void gain(float g) {
+            gain = g;
+        }
+
+        /** Stops the music. The speaker stays connected. */
+        @Override public void close() {
+            synchronized (Bt.this) {
+                if ((streaming || starting) && signal != null) tell(this, 9, end);
+                streaming = starting = false;
+                origin = Double.NaN;
+                askedAt = 0;
+            }
+        }
+    }
+
+    // ---- Bytes ----
+
+    private static int word(byte[] b, int at) {
+        return b[at] & 255 | (b[at + 1] & 255) << 8;
+    }
+
+    /** Joins numbers, as one byte each, and byte arrays. */
+    private static byte[] join(Object... parts) {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        for (Object p : parts) {
+            if (p instanceof byte[]) b.write((byte[]) p, 0, ((byte[]) p).length);
+            else b.write(((Number) p).intValue());
+        }
+        return b.toByteArray();
+    }
+
+    private static String clean(byte[] b, int from, int to) {
+        int end = from;
+        while (end < to && b[end] != 0) end++;
+        return new String(b, from, end - from, java.nio.charset.StandardCharsets.UTF_8).replaceAll("\\p{Cntrl}", " ").trim();
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder s = new StringBuilder();
+        for (byte v : b) s.append(Character.forDigit(v >> 4 & 15, 16)).append(Character.forDigit(v & 15, 16));
+        return s.toString();
+    }
+
+    private static byte[] bytes(String hex) {
+        byte[] b = new byte[hex.length() / 2];
+        for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        return b;
+    }
+}

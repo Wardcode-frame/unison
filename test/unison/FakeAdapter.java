@@ -1,0 +1,250 @@
+package unison;
+
+import java.io.ByteArrayOutputStream;
+import java.util.*;
+import java.util.concurrent.*;
+
+/** A Bluetooth adapter with speakers in range, as seen from the USB side. Answers like the real thing, on its own thread. */
+final class FakeAdapter implements Bt.Port {
+    static final class Speaker {
+        final byte[] address;
+        final String name;
+        /** Too old to know "get all capabilities" and delay reports. */
+        boolean old;
+        byte[] key;
+        int handle, there, media, sdp, starts;
+        String record;
+        /** Everything played. */
+        final List<byte[]> packets = new CopyOnWriteArrayList<>();
+
+        Speaker(int n, String name) {
+            address = new byte[] {(byte) n, 2, 3, 4, 5, 6};
+            this.name = name;
+        }
+    }
+
+    final List<Speaker> speakers = new ArrayList<>();
+    final List<String> faults = new CopyOnWriteArrayList<>();
+    private final ExecutorService radio = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r);
+        t.setDaemon(true);
+        return t;
+    });
+    /** A Realtek chip that has not been given its firmware yet. */
+    boolean blank;
+    final ByteArrayOutputStream firmware = new ByteArrayOutputStream();
+    byte[] file;
+    volatile boolean closed;
+    Bt bt;
+
+    @Override public void command(byte[] c) {
+        radio.execute(() -> {
+            try {
+                obey(c[0] & 255 | (c[1] & 255) << 8, Arrays.copyOfRange(c, 3, c.length));
+            } catch (RuntimeException e) {
+                faults.add("command " + HexFormat.of().formatHex(c) + ": " + e);
+            }
+        });
+    }
+
+    @Override public void data(byte[] d) {
+        radio.execute(() -> {
+            try {
+                for (Speaker s : speakers) if (s.handle == (d[0] & 255 | (d[1] & 15) << 8)) hear(s, d);
+            } catch (RuntimeException e) {
+                faults.add("data " + HexFormat.of().formatHex(d) + ": " + e);
+            }
+        });
+    }
+
+    @Override public byte[] firmware() {
+        return file;
+    }
+
+    @Override public void close() {
+        closed = true;
+    }
+
+    private static byte[] b(Object... parts) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        for (Object p : parts) {
+            if (p instanceof byte[]) o.writeBytes((byte[]) p);
+            else o.write((Integer) p);
+        }
+        return o.toByteArray();
+    }
+
+    private void event(int code, Object... params) {
+        byte[] p = b(params);
+        bt.event(b(code, p.length, p));
+    }
+
+    private void done(int op, Object... params) {
+        event(0x0e, 1, op & 255, op >> 8, b(params));
+    }
+
+    private Speaker at(byte[] p) {
+        for (Speaker s : speakers) if (Arrays.equals(s.address, Arrays.copyOf(p, 6))) return s;
+        return null;
+    }
+
+    private void obey(int op, byte[] p) {
+        if (blank && op != 0x0c03 && op != 0x1001 && op >> 10 != 0x3f) faults.add("used before its firmware: " + Integer.toHexString(op));
+        Speaker s = p.length < 6 ? null : at(p);
+        switch (op) {
+            case 0x1001: // Once its firmware runs, a Realtek chip gives that file's version instead of its own number
+                if (blank) done(op, 0, 10, 0x0b, 0, 10, 0x5d, 0, 0x61, 0x87);
+                else done(op, 0, 10, 0xc6, 0xdf, 10, 0x5d, 0, 0x22, 0xd9);
+                break;
+            case 0x1005: done(op, 0, 310 & 255, 310 >> 8, 64, 8, 0, 8, 0); break;
+            case 0xfc6d: done(op, 0, 1); break;
+            case 0xfc20:
+                firmware.write(p, 1, p.length - 1);
+                if ((p[0] & 128) != 0) blank = false;
+                done(op, 0, p[0] & 255);
+                break;
+            case 0x0401:
+                event(0x0f, 0, 1, 1, 4);
+                // One says its name at once. The other has to be asked. A keyboard is not a speaker.
+                for (Speaker f : speakers) {
+                    if (f.old) event(0x02, 1, f.address, 1, 0, 0, 0x14, 0x04, 0x24, 0, 0);
+                    else event(0x2f, 1, f.address, 1, 0, 0x14, 0x04, 0x24, 0, 0, 0xc0, f.name.length() + 1, 9, f.name.getBytes(), new byte[230 - f.name.length()]);
+                }
+                event(0x22, 1, new byte[] {9, 9, 9, 9, 9, 9}, 1, 0, 0x40, 0x05, 0, 0, 0, 0xc0);
+                event(0x01, 0);
+                break;
+            case 0x0419:
+                event(0x0f, 0, 1, 0x19, 4);
+                event(0x07, 0, s.address, s.name.getBytes(), new byte[248 - s.name.length()]);
+                break;
+            case 0x0405:
+                event(0x0f, 0, 1, 5, 4);
+                if (s == null) event(0x03, 4, 0, 0, Arrays.copyOf(p, 6), 1, 0);
+                else event(0x03, 0, s.handle = 0x100 + speakers.indexOf(s), 1, s.address, 1, 0);
+                break;
+            case 0x0406:
+                event(0x0f, 0, 1, 6, 4);
+                for (Speaker f : speakers) {
+                    if (f.handle == 0 || (f.handle & 255) != p[0]) continue;
+                    f.handle = f.there = f.media = 0;
+                    event(0x05, 0, p[0] & 255, 1, 0x16);
+                }
+                break;
+            case 0x0411:
+                event(0x0f, 0, 1, 0x11, 4);
+                event(0x17, speakers.get(p[0]).address);
+                break;
+            case 0x040b: // Known, unless the speaker forgot
+                done(op, 0, s.address);
+                event(0x06, Arrays.equals(s.key, Arrays.copyOfRange(p, 6, 22)) ? 0 : 6, s.handle & 255, 1);
+                break;
+            case 0x040c:
+                done(op, 0, s.address);
+                event(0x31, s.address);
+                break;
+            case 0x042b:
+                done(op, 0, s.address);
+                event(0x33, s.address, 1, 2, 3, 0);
+                break;
+            case 0x042c:
+                done(op, 0, s.address);
+                s.key = new byte[16];
+                new Random().nextBytes(s.key);
+                event(0x18, s.address, s.key, 4);
+                event(0x06, 0, s.handle & 255, 1);
+                break;
+            case 0x0413:
+                event(0x0f, 0, 1, 0x13, 4);
+                event(0x08, 0, p[0] & 255, 1, 1);
+                say(speakers.get(p[0]), 1, 2, 99, 4, 0, 1, 0, 0x77, 0); // Asks for SDP right away, as many do
+                break;
+            default: done(op, 0);
+        }
+    }
+
+    /** Sends one L2CAP packet, in two pieces to be awkward. */
+    private void say(Speaker s, int cid, Object... data) {
+        byte[] p = b(data), all = b(p.length & 255, p.length >> 8, cid, 0, p);
+        int half = all.length / 2;
+        bt.data(b(s.handle & 255, 0x21, half, 0, Arrays.copyOf(all, half)));
+        bt.data(b(s.handle & 255, 0x11, all.length - half, 0, Arrays.copyOfRange(all, half, all.length)));
+    }
+
+    private final Map<Speaker, ByteArrayOutputStream> partial = new HashMap<>();
+
+    private void hear(Speaker s, byte[] d) {
+        event(0x13, 1, s.handle & 255, 1, 1, 0);
+        if ((d[1] & 0x30) != 0x10) partial.put(s, new ByteArrayOutputStream());
+        partial.get(s).write(d, 4, d.length - 4);
+        byte[] p = partial.get(s).toByteArray();
+        if (p.length < 4 + (p[0] & 255 | (p[1] & 255) << 8)) return;
+        int cid = p[2] & 255;
+        p = Arrays.copyOfRange(p, 4, p.length);
+        if (cid == 0x81) {
+            s.packets.add(p);
+        } else if (cid == 0x80) {
+            answer(s, p[0] & 0xf0, p[1], p);
+        } else if (cid == 0x77) {
+            // Only what was asked for, and never more than fits
+            String got = HexFormat.of().formatHex(p, 5, p.length);
+            if (p[2] == 1) {
+                if (!got.equals("0011350f350d0900093508350619110d09010300")) faults.add("odd SDP answer " + got);
+                s.record = "";
+                say(s, s.sdp, 6, 0, 2, 0, 15, 0x35, 3, 0x19, 0x11, 0x0a, 0, 40, 0x35, 5, 10, 0, 0, 255, 255, 0);
+            } else {
+                int n = p[6];
+                if (n > 40) faults.add("SDP answer too long");
+                s.record += HexFormat.of().formatHex(p, 7, 7 + n);
+                if (p[7 + n] == 1) say(s, s.sdp, 6, 0, 3, 0, 16, 0x35, 3, 0x19, 0x11, 0x0a, 0, 40, 0x35, 5, 10, 0, 0, 255, 255, 1, (int) p[8 + n]);
+                else if (!s.record.startsWith("353a35380900000a00010001") || !s.record.endsWith("090311090001") || s.record.length() != 120) faults.add("odd SDP record " + s.record);
+            }
+        } else if (p[0] == 2) { // Opens a channel: the first is for signals, the second for music
+            int here = s.there == 0 ? 0x80 : 0x81;
+            if (here == 0x80) s.there = p[6];
+            else s.media = p[6];
+            say(s, 1, 3, (int) p[1], 8, 0, here, 0, (int) p[6], 0, 0, 0, 0, 0);
+            say(s, 1, 4, 50, 8, 0, (int) p[6], 0, 0, 0, 1, 2, 0x7f, 3); // 895 bytes at most
+            say(s, 1, 4, 51, 8, 0, (int) p[6], 0, 0, 0, 0x90, 0xfe, 0, 0); // Nonsense, which must do no harm
+        } else if (p[0] == 4) {
+            int there = p[4] == (byte) 0x80 ? s.there : p[4] == (byte) 0x81 ? s.media : 0;
+            if (there != 0) say(s, 1, 5, (int) p[1], 6, 0, there, 0, 0, 0, 0, 0);
+        } else if (p[0] == 3 && p[1] == 99) {
+            if (p[8] != 0) faults.add("SDP refused");
+            else say(s, s.sdp = p[4], 6, 0, 1, 0, 13, 0x35, 3, 0x19, 0x11, 0x0a, 2, 0, 0x35, 3, 9, 0, 9, 0);
+        }
+    }
+
+    private void answer(Speaker s, int label, int what, byte[] p) {
+        if ((p[0] & 3) != 0) return;
+        Object reply = new byte[0];
+        switch (what) {
+            case 1: reply = b(4 | 2, 8, 8, 8, 12, 8); break; // One end that is taken, then two that are free
+            case 12:
+                if (s.old) {
+                    say(s, s.there, label | 1, 12);
+                    return;
+                }
+                reply = b(1, 0, 7, 8, 0, 2, 0, 0, 0, 0, 0, 0, 8, 0); // AAC only
+                if (p[2] == 12) reply = b(1, 0, 4, 2, 2, 0, 7, 6, 0, 0, 0xff, 0xff, 2, 53, 8, 0);
+                break;
+            case 2: reply = b(1, 0, 7, 6, 0, 0, 0x3f, 0xff, 2, 35); break;
+            case 3:
+                if (p[4] != 1 || p[6] != 7 || p[10] != 0x11 || p[11] != 0x15) faults.add("wrong format"); // 48 kHz joint stereo SBC
+                say(s, s.there, label | 2, what);
+                if (!s.old) say(s, s.there, 0x10, 13, 12, 3000 >> 8, 3000 & 255); // Holds sound for 300 ms
+                return;
+            case 7: s.starts++; break;
+            default:
+        }
+        say(s, s.there, label | 2, what, reply);
+    }
+
+    void vanish(Speaker s) {
+        radio.execute(() -> {
+            int h = s.handle;
+            s.handle = s.there = s.media = 0;
+            speakers.set(speakers.indexOf(s), new Speaker(99, "gone"));
+            event(0x05, 0, h & 255, 1, 8);
+        });
+    }
+}
