@@ -8,17 +8,19 @@ import java.util.function.BooleanSupplier;
 /**
  * A small Bluetooth stack for a plug-in USB adapter. Android sends music to only one regular Bluetooth
  * speaker; with a radio of its own, Unison can play to several. It does just what that takes: find,
- * pair (HCI), open channels (L2CAP) and stream (AVDTP, the transport below A2DP).
+ * pair (HCI), open channels (L2CAP) and stream (AVDTP, the transport below A2DP). {@code Phone} replaces
+ * all but the last with the phone's own Bluetooth.
  *
  * <p>The adapter's reader thread calls {@link #event} and {@link #data} and must never wait. Everything
  * that waits for an answer runs on {@link #work}, one step at a time, as adapters expect.
  */
-final class Bt {
+class Bt {
     /** More than this is too much for one adapter's radio. */
     static final int MAX = 4;
     /** How long a speaker holds sound before playing it, when it does not say. */
     private static final double DELAY = 200;
-    private static final int SDP = 1, AVDTP = 25, PAGE = 0x0405, PAIR = 0x0411, ENCRYPT = 0x0413;
+    static final int AVDTP = 25;
+    private static final int SDP = 1, PAGE = 0x0405, PAIR = 0x0411, ENCRYPT = 0x0413;
 
     /** The adapter itself. Each call hands over one whole packet. */
     interface Port {
@@ -46,7 +48,7 @@ final class Bt {
     volatile String problem;
 
     // Guarded by this.
-    private volatile boolean gone;
+    volatile boolean gone;
     private boolean inquiring;
     private final ArrayDeque<byte[]> commands = new ArrayDeque<>();
     private int slots = 1, asked;
@@ -141,10 +143,16 @@ final class Bt {
         changed.run();
     }
 
+    /** Lets a speaker go, but keeps it in the list. */
+    void disconnect(Sink s) {
+        remove(s, false);
+        changed.run();
+    }
+
     private synchronized void remove(Sink s, boolean forget) {
         s.state = State.OFF;
-        if (s.handle >= 0) drop(s);
-        else if (s.step == PAGE) send(0x0408, s.address);
+        if (s.handle < 0 && s.step == PAGE) send(0x0408, s.address);
+        else drop(s);
         // Its last events must still find it.
         if (forget) s.forgotten = true;
         if (forget && s.handle < 0) sinks.remove(s);
@@ -158,9 +166,14 @@ final class Bt {
                 return true;
             }, 500);
             gone(null);
-            port.close();
+            shut();
         }, "bluetooth close");
         t.start();
+    }
+
+    /** Lets go of the radio. */
+    void shut() {
+        port.close();
     }
 
     /** The adapter was unplugged or stopped working. */
@@ -190,7 +203,7 @@ final class Bt {
 
     // ---- Commands (HCI) ----
 
-    private void prepare() throws IOException {
+    void prepare() throws IOException {
         need(command(0x0c03));
         byte[] v = need(command(0x1001));
         if (v.length > 8 && word(v, 5) == 0x5d && v[8] >= (byte) 0x87 && v[8] <= (byte) 0x89) {
@@ -265,7 +278,7 @@ final class Bt {
     }
 
     /** Waits for something the reader thread will bring about. False if it took too long. */
-    private synchronized boolean pause(BooleanSupplier ok, long ms) {
+    final synchronized boolean pause(BooleanSupplier ok, long ms) {
         double end = Ws.now() + ms;
         try {
             while (!ok.getAsBoolean() && !gone) {
@@ -400,7 +413,7 @@ final class Bt {
         return null;
     }
 
-    private void lost(Sink s, int why) {
+    final void lost(Sink s, int why) {
         credits += s.flying;
         boolean was = s.state == State.READY;
         s.clear();
@@ -436,17 +449,22 @@ final class Bt {
             stream(s);
             synchronized (this) {
                 if (s.handle < 0) throw new IOException("The connection was lost.");
+                if (s.state != State.CONNECTING) { // Not wanted any more
+                    drop(s);
+                    return;
+                }
                 s.state = State.READY;
                 s.tries = 0;
                 s.problem = null;
             }
         } catch (IOException e) {
-            s.problem = e.getMessage();
             synchronized (this) {
                 if (s.handle >= 0) {
-                    send(0x0406, s.handle, s.handle >> 8, 0x13);
+                    drop(s);
                     pause(() -> s.handle < 0, 3000);
                 }
+                if (s.state != State.CONNECTING) return;
+                s.problem = e.getMessage();
                 if (s.tries > 0) again(s);
                 else s.state = State.OFF;
             }
@@ -455,7 +473,7 @@ final class Bt {
     }
 
     /** Connects, pairs if needed, and switches encryption on. */
-    private void link(Sink s) throws IOException {
+    void link(Sink s) throws IOException {
         for (int attempt = 0; ; attempt++) {
             synchronized (this) {
                 s.clear();
@@ -532,12 +550,17 @@ final class Bt {
             s.media = media;
             return;
         }
-        throw new IOException("This speaker refused to play.");
+        throw new IOException(refusal());
+    }
+
+    /** What to tell the user about a speaker that takes no music. */
+    String refusal() {
+        return "This speaker refused to play.";
     }
 
     // ---- Channels (L2CAP) ----
 
-    private static final class Channel {
+    static final class Channel {
         final int psm, here;
         int there, mtu = 672;
         boolean accepted, agreed, refused;
@@ -552,7 +575,7 @@ final class Bt {
         }
     }
 
-    private Channel channel(Sink s) {
+    Channel channel(Sink s) throws IOException {
         Channel c;
         synchronized (this) {
             if (s.handle < 0) return null;
@@ -675,12 +698,12 @@ final class Bt {
         signal(s, 4, id(), c.there, c.there >> 8, 0, 0, 1, 2, 672, 672 >> 8);
     }
 
-    private void drop(Sink s) {
+    void drop(Sink s) {
         if (s.handle >= 0) send(0x0406, s.handle, s.handle >> 8, 0x13);
     }
 
     /** Queues one packet for a speaker, cut to the adapter's size. */
-    private synchronized void packet(Sink s, int cid, byte[] p) {
+    synchronized void packet(Sink s, int cid, byte[] p) {
         if (s.handle < 0) return;
         p = join(p.length, p.length >> 8, cid, cid >> 8, p);
         for (int at = 0; at < p.length; at += room) {
@@ -776,7 +799,7 @@ final class Bt {
         return s.label | what << 8;
     }
 
-    private void avdtp(Sink s, Channel c, byte[] p) {
+    final void avdtp(Sink s, Channel c, byte[] p) {
         int label = p[0] & 0xf0, type = p[0] & 3, what = p[1] & 0x3f;
         if ((p[0] & 0x0c) != 0) return; // Split messages. None that matter here are long enough.
         if (type != 0) {
@@ -786,6 +809,7 @@ final class Bt {
             } else if (what == 7 && s.starting) {
                 s.starting = false;
                 s.streaming = type == 2;
+                if (s.streaming) s.asks = Integer.MIN_VALUE; // It plays, so from now on be patient
             }
             return;
         }
@@ -831,14 +855,16 @@ final class Bt {
         volatile byte[] key;
 
         // Guarded by Bt.this.
-        private volatile int handle = -1, status;
+        volatile int handle = -1;
+        private volatile int status;
         private volatile boolean forgotten;
         private boolean named, secret, starting;
-        private int step, tries, flying, label, waiting = -1, end, least;
+        private int asks, step, tries, flying, label, waiting = -1, end, least;
         private byte[] reply;
         private final Map<Integer, Channel> channels = new HashMap<>();
-        private Channel signal, media;
-        private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
+        Channel signal;
+        private Channel media;
+        final ArrayDeque<byte[]> queue = new ArrayDeque<>();
         private ByteArrayOutputStream partial;
 
         // Playing. Only the player's thread touches the encoder.
@@ -860,9 +886,9 @@ final class Bt {
             this.name = name;
         }
 
-        private void clear() {
+        void clear() {
             handle = -1;
-            flying = 0;
+            asks = flying = 0;
             waiting = -1;
             streaming = starting = secret = false;
             delay = DELAY;
@@ -892,8 +918,15 @@ final class Bt {
                 synchronized (Bt.this) {
                     if (state == State.READY && signal != null && Ws.now() - askedAt > 1500) {
                         askedAt = Ws.now();
-                        starting = true;
-                        tell(this, 7, end);
+                        if (asks++ == 4) {
+                            state = State.OFF;
+                            problem = refusal();
+                            drop(this);
+                            changed.run();
+                        } else {
+                            starting = true;
+                            tell(this, 7, end);
+                        }
                     }
                 }
                 rest(n / 48.);
@@ -990,7 +1023,7 @@ final class Bt {
     }
 
     /** Joins numbers, as one byte each, and byte arrays. */
-    private static byte[] join(Object... parts) {
+    static byte[] join(Object... parts) {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         for (Object p : parts) {
             if (p instanceof byte[]) b.write((byte[]) p, 0, ((byte[]) p).length);

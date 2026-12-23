@@ -42,9 +42,23 @@ Packets are sent about 700 ms before they should be heard. A receiver estimates 
 offset from the ping with the lowest round trip, subtracts its own output latency, and holds
 sync by resampling by at most 0.5 %. Errors above 60 ms are fixed with a jump.
 
-# Bluetooth speakers on a USB adapter
+# Several Bluetooth speakers
 
-This part is ordinary Bluetooth, spoken by Unison itself because Android's own stack plays to one speaker only.
-`Usb.java` moves HCI packets over Android's USB host API, with no root. `Bt.java` does pairing, L2CAP, the SDP answer
-and AVDTP. `Sbc.java` encodes 48 kHz joint stereo at bitpool 51, or 35 with more than two speakers, and lower when a
-link cannot keep up. Each speaker is delayed by what it reports, or 200 ms if it reports nothing.
+Android's music service (A2DP) plays to one speaker, and while it runs, apps may not open the music channel (PSM 25).
+There are two ways around it. Both end in `Bt.java`, which speaks AVDTP, and `Sbc.java`, which encodes 48 kHz joint
+stereo at bitpool 51, or 35 with more than two speakers, and lower when a link cannot keep up. Each speaker is delayed
+by what it reports, or 200 ms if it reports nothing.
+
+**The phone's own Bluetooth** (`Phone.java`). With Bluetooth off but "Bluetooth scanning" on, Android stops its music
+service and keeps the radio running. Unison holds that state with `enableBLE()` and opens the channels itself with
+`createL2capSocket(25)`. Neither method is public, so a future Android may take them away.
+
+- Android's app sockets ask for Enhanced Retransmission Mode, which AVDTP does not use. A speaker that lists the mode
+  can answer that it wants basic mode, and Android then follows. One that just hangs up cannot be used this way.
+- For a speaker that does not list it, Android refuses the socket, and that refusal switches every other socket waiting
+  for the same new link to basic mode. So Unison opens three at once: one is refused, two become signals and music.
+  The music channel then opens before AVDTP asks for it, which only works if the speaker puts up with that.
+- Unison lets go of the channels as soon as Bluetooth starts turning on, before Android's music service wants them.
+
+**A USB adapter** (`Usb.java`). Unison moves HCI packets over Android's USB host API, with no root, and does pairing,
+L2CAP and the SDP answer itself.

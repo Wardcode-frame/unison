@@ -18,16 +18,12 @@ Then open the file and tap **Install**. Android warns about any app from outside
 
 Open Unison, tap **Share music**, then play your music.
 
-**With one phone:** switch on any mix of the phone's speaker, one Bluetooth speaker and a USB-C or wired output.
+**Several Bluetooth speakers from one phone:** pair them in the Bluetooth settings, as usual. In Unison, tap
+**Use my paired speakers** and allow what Android asks. Up to 4 speakers play at once. Android's own Bluetooth is off
+meanwhile, so watches, earbuds and calls disconnect from it. Unison offers to turn it back on when you stop; if you
+stop from the notification, open Unison or the Bluetooth settings to do so.
 
-**With two or more regular Bluetooth speakers:** you need a USB Bluetooth adapter, about $10.
-
-1. Plug the adapter into the phone, open Unison and allow the adapter.
-2. Tap **Share music**.
-3. Put a speaker in pairing mode and disconnect it from the phone's own Bluetooth. Tap its name when it appears.
-   For the next one, tap **Search** again.
-
-The adapter takes up to 4 speakers, and the phone's own Bluetooth one more. They reconnect by themselves next time.
+**The phone's speaker, a USB-C or wired output and one Bluetooth speaker** also mix freely, with Bluetooth left on.
 
 **With more devices, up to 5:** connect each extra Bluetooth speaker to its own phone, tablet or laptop on the same
 Wi-Fi or hotspot. Tap **Add another phone, tablet or laptop** and scan the code with it. No app needed there, but on
@@ -35,11 +31,13 @@ Android it lets the screen turn off.
 
 ## Good to know
 
-- **Why an adapter?** Android sends music to only one regular Bluetooth speaker, and blocks apps from reaching a
-  second. LE Audio devices are the exception: turn on *Audio sharing* in the Bluetooth settings.
-- **Which adapter?** One with a Realtek RTL8761B chip, such as the TP-Link UB500, plus a USB-C adapter if its plug is
-  the big one. Unison downloads a 44 KB driver file for it once. Skip no-name "CSR" sticks: many are faulty copies.
-  So far this is tested only with simulated adapters and speakers.
+- **Not every speaker allows this.** Unison tells you when one refuses. It may still play through a USB
+  Bluetooth adapter (about $10) in the phone, with a Realtek RTL8761B chip, such as the TP-Link UB500. Plug it in, tap
+  **Share music**, put the speaker in pairing mode and tap its name. Skip no-name "CSR" sticks: many are faulty copies.
+- **First time only:** Android may send you to turn on *Bluetooth scanning*. An adapter needs a 44 KB driver file, which
+  Unison downloads.
+- Playing to several Bluetooth speakers is so far tested only with simulated speakers on Android 17.
+- **LE Audio devices** can do this without Unison: turn on *Audio sharing* in the Bluetooth settings.
 - **Music apps:** works with YouTube Music, YouTube and any player that allows audio capture. Spotify and
   Chrome block it, and Unison tells you when that happens.
 - **Hear an echo?** Some speakers hide their delay. Tap − or + under that device.

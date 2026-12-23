@@ -1,6 +1,7 @@
 package unison;
 
 import android.app.*;
+import android.bluetooth.*;
 import android.content.*;
 import android.content.pm.ServiceInfo;
 import android.media.*;
@@ -10,6 +11,7 @@ import android.net.nsd.*;
 import android.net.wifi.WifiManager;
 import android.os.*;
 import android.provider.Settings;
+import android.view.KeyEvent;
 import java.io.*;
 import java.net.*;
 import java.util.*;
@@ -45,6 +47,9 @@ public final class Session extends Service {
     private static final int BATCH = 24;
     private boolean finding;
     private double findAt, findWait;
+    /** Whether Bluetooth went off for Unison, so that the start screen can offer to turn it on again. */
+    static boolean dark;
+    private BroadcastReceiver back;
     /** The adapter for more Bluetooth speakers, or null while none is plugged in and allowed. */
     Bt bt;
     private String plugged, refused;
@@ -263,6 +268,63 @@ public final class Session extends Service {
     /** Why the adapter cannot be used, or null. */
     String trouble() {
         return bt == null ? refused : bt.problem;
+    }
+
+    /** The phone's Bluetooth, or null. Always the same object, see {@link Phone#awake}. */
+    static BluetoothAdapter radio(Context c) {
+        BluetoothManager m = c.getApplicationContext().getSystemService(BluetoothManager.class);
+        return m == null ? null : m.getAdapter();
+    }
+
+    /**
+     * Plays to these speakers through the phone's own radio. Bluetooth is being switched off for that.
+     *
+     * @param resume whether music was playing. Music apps pause when Bluetooth goes off.
+     */
+    void several(String speakers, boolean resume) {
+        dark = true;
+        if (bt != null) bt.close();
+        boolean[] paused = {resume};
+        Phone[] made = new Phone[1];
+        bt = made[0] = new Phone(radio(this), speakers, () -> main.post(() -> {
+            if (bt != made[0]) return;
+            outputs();
+            for (Bt.Sink s : bt.sinks) {
+                if (!paused[0] || s.state != Bt.State.READY) continue;
+                paused[0] = false;
+                // By then it shows whether the music did pause.
+                main.postDelayed(() -> {
+                    if (bt == made[0] && !hearing()) play();
+                }, 3500);
+            }
+        }));
+        if (back == null) {
+            back = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) {
+                    int state = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, 0);
+                    // Leave before Android's music service needs the channel.
+                    if (state == BluetoothAdapter.STATE_TURNING_ON || state == BluetoothAdapter.STATE_ON) normal();
+                }
+            };
+            registerReceiver(back, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+        }
+        bt.start();
+        outputs();
+    }
+
+    /** Presses play in the music app. */
+    private void play() {
+        AudioManager am = getSystemService(AudioManager.class);
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY));
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY));
+    }
+
+    /** Leaves the phone's Bluetooth to Android again. */
+    void normal() {
+        if (!(bt instanceof Phone)) return;
+        bt.close();
+        bt = null;
+        outputs();
     }
 
     /** Starts using an adapter when one is plugged in, and stops when it is gone. */
@@ -628,6 +690,7 @@ public final class Session extends Service {
         }
         if (projection != null) projection.stop();
         if (sessions != null) unregisterReceiver(sessions);
+        if (back != null) unregisterReceiver(back);
         if (devices != null) getSystemService(AudioManager.class).unregisterAudioDeviceCallback(devices);
         if (advert != null) {
             try {
