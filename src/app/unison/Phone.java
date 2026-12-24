@@ -20,6 +20,10 @@ import java.util.function.Consumer;
 final class Phone extends Bt {
     /** Android's number for "off, but awake". */
     private static final int AWAKE = 15;
+    /** What to say about a speaker that only Android's own music service can play to. */
+    static final String PICKY = "This speaker needs Android's own Bluetooth. It joins once the others are connected.";
+    /** What to do once the radio is free again. */
+    volatile Runnable left;
     private final BluetoothAdapter radio;
     private final Map<Sink, Link> links = new HashMap<>();
     private final Context context;
@@ -88,11 +92,11 @@ final class Phone extends Bt {
     }
 
     /** Finds a method that Android has but does not list for apps, or null. */
-    private static Method hidden(Class<?> c, String name) {
+    static Method hidden(Class<?> c, String name) {
         try {
             for (Method m : Property.of(Class.class, Method[].class, "DeclaredMethods").get(c)) {
-                // One takes the channel's number, the others nothing.
-                if (m.getName().equals(name) && m.getParameterCount() == (name.equals("createL2capSocket") ? 1 : 0)) return m;
+                // Two take a channel's number or a speaker, the others nothing.
+                if (m.getName().equals(name) && m.getParameterCount() == (name.equals("createL2capSocket") || name.equals("connect") ? 1 : 0)) return m;
             }
         } catch (RuntimeException e) {
             // Not on this phone.
@@ -100,10 +104,11 @@ final class Phone extends Bt {
         return null;
     }
 
-    private static Object call(Method m, Object on, Object... args) {
+    static Object call(Method m, Object on, Object... args) {
         try {
             return m.invoke(on, args);
         } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.add("Android refuses: " + (e.getCause() == null ? e : e.getCause()));
             return null;
         }
     }
@@ -136,7 +141,8 @@ final class Phone extends Bt {
                     there = known || l.silent || seen.contains(l.device.getAddress());
                 }
                 // A speaker that does not answer at all takes five seconds.
-                if (!there && Ws.now() - start > 4500) throw new IOException("Not found. Turn the speaker on, and disconnect it from other phones.");
+                s.absent = !there && Ws.now() - start > 4500;
+                if (s.absent) throw new IOException("Not found. Turn the speaker on, and disconnect it from other phones.");
                 // Android asks for a transfer mode that this speaker does not know, and gives up. That also makes it
                 // use the plain mode for whatever else is waiting for the same link, so once the link is down, let
                 // the channels for signals and music wait behind a third.
@@ -184,7 +190,7 @@ final class Phone extends Bt {
                 if (l.queued && !l.closed && (l.linked() || s.spare == 0)) {
                     s.picky = true;
                     s.spare = 0;
-                    throw new IOException("This speaker only works with Android's own Bluetooth. That can play to one speaker next to the others.");
+                    throw new IOException(PICKY);
                 }
                 if (l.queued || !l.open(1, AVDTP)) throw new IOException(refusal());
                 l.listen(l.open.get(1));
@@ -219,6 +225,7 @@ final class Phone extends Bt {
         for (Sink s : sinks) drop(s);
         awake(radio, false);
         context.unregisterReceiver(acl);
+        if (left != null) left.run();
     }
 
     /** The connection to one speaker. */

@@ -102,9 +102,9 @@ class Bt {
         submit(() -> {
             try {
                 prepare();
-                ready = true;
                 Log.add("Bluetooth is ready for " + sinks.size() + " speakers");
-                for (Sink s : sinks) connect(s);
+                for (Sink s : sinks) if (s.problem == null) connect(s);
+                ready = true;
             } catch (IOException e) {
                 if (!gone) problem = e.getMessage();
                 Log.add("Bluetooth cannot start: " + e.getMessage());
@@ -157,7 +157,7 @@ class Bt {
     void connect(Sink s) {
         s.state = State.CONNECTING;
         s.problem = null;
-        s.picky = false;
+        s.picky = s.absent = false;
         s.tries = 0;
         s.spare = spare();
         submit(() -> open(s));
@@ -192,6 +192,8 @@ class Bt {
 
     /** Lets a speaker go, but keeps it in the list. */
     void disconnect(Sink s) {
+        s.picky = false;
+        s.problem = null;
         remove(s, false);
         changed.run();
     }
@@ -484,7 +486,7 @@ class Bt {
     private void again(Sink s) {
         if (gone || deaf || s.tries >= 3) {
             s.state = State.OFF;
-            if (deaf) s.problem = "The connection was lost. Go back to normal Bluetooth, then start again.";
+            if (deaf) s.problem = "The connection was lost.";
             return;
         }
         try {
@@ -1034,6 +1036,8 @@ class Bt {
         int spare;
         /** Whether only Android's own music service can play to it. */
         volatile boolean picky;
+        /** Whether it did not answer at all the last time. */
+        volatile boolean absent;
         /** Whether it played since it connected. */
         boolean played;
         private int asks, step, tries, flying, label, waiting = -1, end, least;

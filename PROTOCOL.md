@@ -69,8 +69,11 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   within a few seconds.
 - Some speakers with only basic mode, such as the JBL Clip 3, refuse the music channel until AVDTP asks for it. By then
   the link is up, so Android does not open it. Such a speaker needs Android's own music service: Unison starts the
-  others first, and then lets Bluetooth come on. Channels that are open survive that. Android keeps what the speakers
+  others first, lets Bluetooth come on, and has Android connect that speaker (`Own.java`, with the hidden
+  `BluetoothA2dp.connect()`). Channels that are open survive that. Android keeps what the speakers
   answer to itself from then on, so nothing can be stopped, started, connected or woken up, only played to.
+- Unison remembers such a speaker. The next time it connects it before Bluetooth goes off, which shows that it is there,
+  and makes it the one that Android itself goes back to when Bluetooth comes on, instead of one that Unison plays to.
 - Otherwise Unison lets go of the channels as soon as Bluetooth starts turning on.
 
 **A USB adapter** (`Usb.java`). Unison moves HCI packets over Android's USB host API, with no root, and does pairing,

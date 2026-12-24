@@ -23,8 +23,8 @@ Open Unison, tap **Share music**, then play your music.
 meanwhile, so watches, earbuds and calls disconnect from it. Unison offers to turn it back on when you stop; if you
 stop from the notification, open Unison or the Bluetooth settings to do so.
 
-Some speakers, such as the JBL Clip 3, only work with Android's own Bluetooth. One of them can still join the others: tap
-**Play to it through Android** under its name, then connect it in the Bluetooth settings.
+Some speakers, such as the JBL Clip 3, only work with Android's own Bluetooth. Unison notices, asks to turn Bluetooth back
+on, and lets one of them join the others by itself. The first time takes longest, because it has to find out.
 
 **The phone's speaker, a USB-C or wired output and one Bluetooth speaker** also mix freely, with Bluetooth left on.
 

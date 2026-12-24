@@ -28,9 +28,6 @@ public final class Main extends Activity {
     private String note;
     /** Whether the link code is showing. */
     private boolean linking;
-    /** The paired speakers, noted before Bluetooth goes off and they can no longer be listed. */
-    private String speakers = "";
-    private boolean resume;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -43,12 +40,7 @@ public final class Main extends Activity {
         scroll.setFitsSystemWindows(true);
         scroll.addView(page);
         setContentView(scroll);
-        if (b == null) {
-            link(getIntent());
-        } else {
-            speakers = b.getString("speakers");
-            resume = b.getBoolean("resume");
-        }
+        if (b == null) link(getIntent());
     }
 
     @Override protected void onNewIntent(Intent i) {
@@ -106,31 +98,25 @@ public final class Main extends Activity {
             requestPermissions(new String[] {Manifest.permission.BLUETOOTH_CONNECT}, 2);
         } else if (!radio.isEnabled()) {
             bluetooth(3);
-        } else {
-            speakers = Phone.paired(radio);
-            if (speakers.isEmpty()) {
-                toast("Pair your speakers in the Bluetooth settings first.");
-                return;
-            }
-            Boolean awake = Phone.awake(radio, true);
-            Log.add("Several speakers: " + speakers.split("\n").length + " paired, radio stays awake: " + awake);
-            try {
-                if (awake == null) throw new ActivityNotFoundException();
-                if (!awake) toast("Turn on Bluetooth scanning, then come back and try again.");
-                resume = Session.now != null && Session.now.hearing();
-                if (awake) startActivityForResult(new Intent("android.bluetooth.adapter.action.REQUEST_DISABLE"), 2);
-                else startActivity(new Intent("android.settings.LOCATION_SCANNING_SETTINGS"));
-            } catch (ActivityNotFoundException e) {
-                Phone.awake(radio, false);
-                toast("This phone does not allow that. A USB Bluetooth adapter can play to several speakers.");
-            }
+        } else if (Session.now != null) {
+            Session.now.start();
         }
     }
 
-    @Override protected void onSaveInstanceState(Bundle b) {
-        super.onSaveInstanceState(b);
-        b.putString("speakers", speakers);
-        b.putBoolean("resume", resume);
+    /** Asks what the session is waiting for. Only the visible screen may. */
+    private void ask(Session s) {
+        int what = s.asking;
+        s.asking = 0;
+        if (what == Session.ON) {
+            bluetooth(what);
+            return;
+        }
+        try {
+            if (what == Session.SCANNING) startActivity(new Intent("android.settings.LOCATION_SCANNING_SETTINGS"));
+            else startActivityForResult(new Intent("android.bluetooth.adapter.action.REQUEST_DISABLE"), what);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            s.unable();
+        }
     }
 
     /** Offers to switch Android's own Bluetooth on. */
@@ -162,22 +148,23 @@ public final class Main extends Activity {
 
     @Override protected void onActivityResult(int code, int result, Intent data) {
         Log.add("Answer to question " + code + ": " + (result == RESULT_OK ? "yes" : "no"));
-        if (code == 2) {
-            if (result == RESULT_OK && Session.now != null) Session.now.several(speakers, resume);
-            else Phone.awake(radio(), false);
+        Session s = Session.now;
+        if (code == Session.OFF) {
+            if (s != null && s.greeting && result == RESULT_OK) {
+                s.several();
+                return;
+            }
+            if (s != null && s.greeting) s.cancel();
+            // It went off for nothing.
+            if (result == RESULT_OK) bluetooth(4);
         } else if (code == 3) {
             if (result == RESULT_OK) several();
         } else if (code == 4) {
             if (result == RESULT_OK) Session.dark = false;
             redraw();
-        } else if (code == 5) {
-            if (result != RESULT_OK) {
-                if (Session.now != null) Session.now.mixing = false;
-                return;
-            }
-            Session.dark = false;
-            toast("Now tap the speaker to connect it, then come back.");
-            startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+        } else if (code == Session.ON) {
+            if (result == RESULT_OK) Session.dark = false;
+            else if (s != null) s.calm();
         } else if (result == RESULT_OK && data != null) {
             startForegroundService(new Intent(this, Session.class).setAction("share").putExtra("consent", data));
         }
@@ -273,7 +260,8 @@ public final class Main extends Activity {
                 Bt.Sink k = l.getValue().sink;
                 if (k != null) b.append(k.state).append(k.problem);
             }
-            b.append(Usb.find(this) != null).append(s.trouble());
+            b.append(Usb.find(this) != null).append(s.trouble()).append(s.mixing).append(s.greeting).append(s.joining).append(s.failed)
+                    .append(s.own != null && s.own.refused);
             if (s.bt != null) {
                 b.append(s.bt.ready).append(s.bt.scanning).append(s.bt.deaf);
                 for (Bt.Sink k : s.bt.found) b.append(k.name);
@@ -292,6 +280,7 @@ public final class Main extends Activity {
             else joined(s);
         }
         for (Runnable r : live) r.run();
+        if (s != null && s.asking != 0) ask(s);
     }
 
     private void idle() {
@@ -378,28 +367,9 @@ public final class Main extends Activity {
             if (!l.ready() && (l.on || !(s.bt instanceof Phone))) {
                 boolean busy = l.sink.state == Bt.State.CONNECTING;
                 text(c, busy ? "Connecting…" : l.sink.problem == null ? "Not connected" : l.sink.problem, 14, R.color.dim, false);
-                if (l.sink.picky) button(c, "Play to it through Android", true, v -> {
-                    boolean any = false, waiting = false;
-                    for (Bt.Sink k : s.bt.sinks) {
-                        any |= k.state == Bt.State.READY;
-                        waiting |= k.state == Bt.State.CONNECTING;
-                    }
-                    if (waiting) {
-                        toast("Wait until the other speakers are done connecting.");
-                    } else if (!any) {
-                        s.normal();
-                        bluetooth(4);
-                    } else if (!s.synced()) {
-                        // A speaker that waits too long for its first sound may give up, and could not be started again.
-                        toast("Start your music first.");
-                    } else {
-                        s.mix(all -> {
-                            if (all) bluetooth(5);
-                            else toast("One of the other speakers does not start. Switch it off here, then try again.");
-                        });
-                    }
-                });
-                else if (!busy && s.bt.ready && !s.bt.deaf) button(c, "Connect", false, v -> s.bt.connect(l.sink));
+                if (s.bt.deaf) button(c, "Reconnect", true, v -> several());
+                else if (l.sink.picky && !s.mixing && !s.busy()) button(c, "Let it join", true, v -> s.mix(l.sink));
+                else if (!busy && !l.sink.picky && s.bt.ready) button(c, "Connect", false, v -> s.bt.connect(l.sink));
                 continue;
             }
             if (!l.on) continue;
@@ -471,13 +441,20 @@ public final class Main extends Activity {
             if (radio() == null) return;
             LinearLayout c = card();
             text(c, "Several Bluetooth speakers", 20, R.color.text, true);
+            String solo = !s.joining && !s.failed ? null
+                    : s.own != null && s.own.refused ? "This phone does not let Unison connect the last speaker. Do it in the Bluetooth settings below."
+                    : s.joining ? "Connecting the last speaker…"
+                    : "The last speaker did not answer. Turn it on, and disconnect it from other phones.";
+            if (solo != null) text(c, solo, 14, R.color.text, true);
+            if (s.failed) button(c, "Try again", true, v -> s.join());
             if (s.bt == null) {
                 text(c, "Play to all speakers paired with this phone. Android's own Bluetooth goes off meanwhile, so watches, "
                         + "earbuds and calls disconnect from it.", 14, R.color.dim, false);
-                button(c, "Use my paired speakers", true, v -> several());
+                if (s.greeting) text(c, "Getting ready…", 14, R.color.text, true);
+                else if (!s.joining) button(c, "Use my paired speakers", true, v -> several());
             } else {
-                text(c, s.trouble() != null ? s.trouble() : s.bt.deaf ? "Android's own Bluetooth is on again. It can play to one more speaker: "
-                        + "connect it in the Bluetooth settings below." : s.bt.ready ? "Android's own Bluetooth is off while Unison uses it." : "Getting ready…",
+                text(c, s.trouble() != null ? s.trouble() : s.bt.deaf ? "Android's own Bluetooth plays to one of the speakers, and Unison to the others."
+                        : s.bt.ready ? "Android's own Bluetooth is off while Unison uses it." : "Getting ready…",
                         14, R.color.dim, false);
                 button(c, "Back to normal Bluetooth", false, v -> {
                     s.normal();
