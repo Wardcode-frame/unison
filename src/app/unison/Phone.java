@@ -8,6 +8,7 @@ import java.io.*;
 import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 
 /**
  * This phone's own Bluetooth, playing to several speakers at once.
@@ -22,21 +23,27 @@ final class Phone extends Bt {
     private final BluetoothAdapter radio;
     private final Map<Sink, Link> links = new HashMap<>();
     private final Context context;
-    /** The speakers that only know the plain mode, so that no channel can be added to a link that is up. */
-    private final Set<Sink> plain = Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
-    /** The speakers with a radio link, and all that had one. */
+    /** The speakers that played with both channels opened at once, because they only know the plain mode. */
+    private final Set<Sink> plain = new HashSet<>();
+    /** The speakers with a radio link, and those that seem to have had one since the last try began. */
     private final Set<String> up = new HashSet<>(), seen = new HashSet<>();
+    /** Whether this phone tells about radio links. */
+    private boolean tells;
     private final BroadcastReceiver acl = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-            // Bluetooth Low Energy, which speakers use for their own app, does not count.
-            if (d == null || i.getIntExtra("android.bluetooth.device.extra.TRANSPORT", 1) == 2) return;
+            if (d == null) return;
+            // Bluetooth Low Energy (2), which speakers use for their own app, does not count. Not all phones tell.
+            int kind = i.getIntExtra("android.bluetooth.device.extra.TRANSPORT", 0);
+            boolean on = i.getAction().endsWith("ACL_CONNECTED");
+            for (Sink s : sinks) if (hex(s.address).equalsIgnoreCase(d.getAddress().replace(":", ""))) note(s, "radio link " + (on ? "up" : "down") + ", kind " + kind);
+            if (kind == 2) return;
             synchronized (Phone.this) {
-                if (i.getAction().endsWith("ACL_CONNECTED")) {
-                    up.add(d.getAddress());
-                    seen.add(d.getAddress());
-                } else {
-                    up.remove(d.getAddress());
+                if (on) seen.add(d.getAddress());
+                if (kind == 1) {
+                    tells = true;
+                    if (on) up.add(d.getAddress());
+                    else up.remove(d.getAddress());
                 }
                 Phone.this.notifyAll();
             }
@@ -45,14 +52,14 @@ final class Phone extends Bt {
 
     Phone(Context context, BluetoothAdapter radio, String speakers, Runnable changed) {
         super(null, speakers, changed);
-        this.context = context;
+        this.context = context.getApplicationContext(); // It has to outlive the service for a moment
         this.radio = radio;
         IntentFilter f = new IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED);
         f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
         // The same, as some versions of Android call it while Bluetooth is off.
         f.addAction("android.bluetooth.adapter.action.BLE_ACL_CONNECTED");
         f.addAction("android.bluetooth.adapter.action.BLE_ACL_DISCONNECTED");
-        context.registerReceiver(acl, f);
+        this.context.registerReceiver(acl, f);
     }
 
     /** The speakers paired with this phone, in the form the constructor wants. Only while Bluetooth is on. */
@@ -111,17 +118,19 @@ final class Phone extends Bt {
         for (Sink o : sinks) if (o.state == State.READY) playing++;
         if (playing >= MAX) throw new IOException("Up to " + MAX + " speakers can play at once. Switch one off first.");
         Link l = new Link(s);
+        boolean known;
         synchronized (this) {
             s.clear();
             links.put(s, l);
             if (!l.linked()) seen.remove(l.device.getAddress());
+            known = plain.contains(s);
         }
         try {
             double start = Ws.now();
-            if (plain.contains(s) || !l.open(1, AVDTP)) {
+            if (known || !l.open(1, AVDTP)) {
                 boolean there;
                 synchronized (this) {
-                    there = plain.contains(s) || seen.contains(l.device.getAddress());
+                    there = known || l.silent || seen.contains(l.device.getAddress());
                 }
                 // A speaker that does not answer at all takes five seconds.
                 if (!there && Ws.now() - start > 4500) throw new IOException("Not found. Turn the speaker on, and disconnect it from other phones.");
@@ -130,10 +139,8 @@ final class Phone extends Bt {
                 // the channels for signals and music wait behind a third.
                 l.settle();
                 // The remote control needs the same. Leave it out the second time, in case it is what bothers the speaker.
-                Thread t = s.spare > 0 ? Server.thread("remote", () -> l.open(2, AVCTP)) : null;
+                if (s.spare > 0) Server.thread("remote", () -> l.open(2, AVCTP));
                 l.open(3, AVDTP);
-                if (t != null) Server.join(t, 15000);
-                if (!l.open.isEmpty()) plain.add(s);
             }
             l.start();
         } catch (IOException e) {
@@ -144,7 +151,8 @@ final class Phone extends Bt {
 
     @Override void note(Sink s, String what) {
         super.note(s, what);
-        android.util.Log.i("Unison", s.name + ": " + what);
+        // For a computer, after: adb shell setprop log.tag.Unison DEBUG
+        if (android.util.Log.isLoggable("Unison", android.util.Log.DEBUG)) android.util.Log.d("Unison", s.name + ": " + what);
     }
 
     @Override int spare() {
@@ -158,21 +166,17 @@ final class Phone extends Bt {
         }
         if (l == null) return null;
         if (psm == AVCTP) {
-            if (l.remote.isEmpty() && (plain.contains(s) || !l.open(1, AVCTP))) return null;
-            Channel c = new Channel(psm, 0);
-            c.there = 2;
-            synchronized (this) {
-                s.control = c;
-            }
-            l.listen(l.remote.get(0));
-            return c;
+            l.open(1, AVCTP);
+            return s.control;
         }
-        if (s.signal != null && l.open.size() < 2) {
-            if (plain.contains(s) || !l.open(1, AVDTP)) throw new IOException(refusal());
-            l.listen(l.open.get(1));
+        if (s.signal != null) {
+            if (l.open.size() < 2) {
+                if (!l.open(1, AVDTP)) throw new IOException(refusal());
+                l.listen(l.open.get(1));
+            }
         }
         // The number says which socket.
-        Channel c = new Channel(0, 0);
+        Channel c = new Channel(psm, 0);
         c.there = s.signal == null ? 0 : 1;
         c.mtu = l.open.get(c.there).getMaxTransmitPacketSize();
         c.accepted = c.agreed = true;
@@ -180,9 +184,10 @@ final class Phone extends Bt {
     }
 
     @Override synchronized void packet(Sink s, int cid, byte[] p) {
-        if (s.handle < 0) return;
+        Link l = links.get(s);
+        if (l == null || l.closed) return;
         if (cid != 1) note(s, "> " + hex(p));
-        s.queue.add(join(cid, p));
+        (cid == 2 ? l.answers : s.queue).add(join(cid, p));
         notifyAll();
     }
 
@@ -207,9 +212,13 @@ final class Phone extends Bt {
         final BluetoothDevice device;
         /** First the one for signals, then the one for music. */
         final List<BluetoothSocket> open = new CopyOnWriteArrayList<>();
-        /** The remote control's. */
-        final List<BluetoothSocket> remote = new CopyOnWriteArrayList<>();
-        /** Those that are not open yet too. Guarded by the outer class, like {@link #closed}. */
+        /** Whether both of these were opened at once. */
+        boolean together;
+        /** Whether Android left a question for a channel unanswered. */
+        volatile boolean silent;
+        // Guarded by the outer class.
+        /** What to say on the remote control's channel. */
+        final ArrayDeque<byte[]> answers = new ArrayDeque<>();
         private final List<BluetoothSocket> sockets = new ArrayList<>();
         volatile boolean closed;
         /** Where the speaker answered. */
@@ -222,43 +231,83 @@ final class Phone extends Bt {
 
         /** Opens so many channels at the same moment. False if none succeeded. */
         boolean open(int n, int psm) {
-            List<BluetoothSocket> to = psm == AVCTP ? remote : open;
-            int before = to.size();
-            List<Thread> all = new ArrayList<>();
-            List<BluetoothSocket> waiting = new CopyOnWriteArrayList<>();
+            // Both guarded by the outer class. Whatever is still waiting when time is up must not open later.
+            Set<BluetoothSocket> waiting = new HashSet<>();
+            int[] opened = {0};
             // Finding a speaker takes up to five seconds, and a channel to one that is linked much less.
-            double end = Ws.now() + (linked() ? 6000 : 15000);
+            int limit = linked() ? 6000 : 15000;
             for (int i = 0; i < n; i++) {
-                all.add(Server.thread("connect", () -> {
-                    BluetoothSocket b = (BluetoothSocket) call(hidden(BluetoothDevice.class, "createL2capSocket"), device, psm);
-                    synchronized (Phone.this) {
-                        if (b == null || closed) return;
-                        sockets.add(b);
-                        waiting.add(b);
-                    }
+                BluetoothSocket b = (BluetoothSocket) call(hidden(BluetoothDevice.class, "createL2capSocket"), device, psm);
+                if (b == null) continue;
+                synchronized (Phone.this) {
+                    if (closed) return false;
+                    sockets.add(b);
+                    waiting.add(b);
+                }
+            }
+            List<BluetoothSocket> all;
+            synchronized (Phone.this) {
+                all = new ArrayList<>(waiting);
+            }
+            for (BluetoothSocket b : all) {
+                Server.thread("connect", () -> {
                     double start = Ws.now();
                     String how = "open";
                     try {
                         b.connect();
                         narrow(b);
-                        if (waiting.remove(b)) to.add(b);
-                        else throw new IOException("too late");
                     } catch (IOException | RuntimeException e) {
-                        waiting.remove(b);
-                        shut(b);
                         how = String.valueOf(e.getMessage());
                     }
                     note(s, "channel " + psm + " after " + Math.round(Ws.now() - start) + " ms: " + how);
-                }));
+                    boolean keep;
+                    synchronized (Phone.this) {
+                        keep = waiting.remove(b) && how.equals("open") && !closed;
+                        if (keep) opened[0]++;
+                        if (keep && psm == AVDTP) open.add(b);
+                        else if (keep) keep = control(b);
+                        Phone.this.notifyAll();
+                    }
+                    if (!keep) shut(b);
+                });
             }
-            for (Thread t : all) Server.join(t, (long) Math.max(1, end - Ws.now()));
+            pause(() -> closed || waiting.isEmpty() || opened[0] > 0, limit);
+            pause(() -> closed || waiting.isEmpty(), 2500); // The others follow at once, or not at all
+            synchronized (Phone.this) {
+                all = new ArrayList<>(waiting);
+                waiting.clear();
+            }
             // Android does not always tell that it refused one, so it would wait forever.
-            for (BluetoothSocket b : waiting) {
-                if (!waiting.remove(b)) continue;
-                note(s, "channel " + psm + " never answered");
+            for (BluetoothSocket b : all) {
+                if (!closed) note(s, "channel " + psm + " never answered");
+                silent = true;
                 shut(b);
             }
-            return !closed && to.size() > before;
+            synchronized (Phone.this) {
+                return !closed && opened[0] > 0;
+            }
+        }
+
+        /** Takes a channel for the remote control, unless there is one. Speakers may ask at once, and wait for no answer long. */
+        private boolean control(BluetoothSocket b) {
+            if (s.control != null) return false;
+            Channel c = new Channel(AVCTP, 0);
+            c.there = 2;
+            c.accepted = c.agreed = true;
+            s.control = c;
+            answers.clear();
+            Server.thread("remote answers", () -> send(b, c));
+            Server.thread("remote", () -> {
+                read(b, p -> {
+                    if (s.control == c) avrcp(s, c, p);
+                });
+                synchronized (Phone.this) {
+                    if (s.control == c) s.control = null; // The music plays on
+                    Phone.this.notifyAll();
+                }
+                shut(b);
+            });
+            return true;
         }
 
         /** Whether the radio link to the speaker is up. */
@@ -272,9 +321,9 @@ final class Phone extends Bt {
         void settle() {
             boolean known;
             synchronized (Phone.this) {
-                known = plain.contains(s) || seen.contains(device.getAddress());
+                known = tells;
             }
-            boolean down = known ? !linked() || pause(() -> closed || !linked(), 20000) : pause(() -> closed, 9000);
+            boolean down = known ? pause(() -> closed || !linked(), 20000) : pause(() -> closed, 9000);
             pause(() -> closed, 500); // The speaker needs a moment too
             note(s, "link down: " + (known ? down : "unknown"));
         }
@@ -294,80 +343,84 @@ final class Phone extends Bt {
 
         void start() throws IOException {
             while (open.size() > 2) shut(open.remove(2));
-            if (open.size() == 2) {
-                // The speaker takes the first to arrive for signals. Ask what it can do to learn which that was.
-                for (BluetoothSocket b : open) listen(b);
-                for (int i = 0; i < 2 && heard == null; i++) {
-                    open.get(i).getOutputStream().write(new byte[] {0, 1});
-                    pause(() -> heard != null, 1500);
-                }
-                if (heard == open.get(1)) Collections.swap(open, 0, 1);
-            } else if (open.size() == 1) {
-                listen(open.get(0));
+            together = open.size() == 2;
+            for (BluetoothSocket b : open) listen(b);
+            // The speaker takes the first to arrive for signals. Ask what it can do to learn which that was.
+            for (int i = 0; together && i < 2 && heard == null; i++) {
+                open.get(i).getOutputStream().write(new byte[] {0, 1});
+                pause(() -> closed || heard != null, 1500);
             }
             synchronized (Phone.this) {
-                if (closed || open.isEmpty() || open.size() == 2 && heard == null) {
+                if (closed || open.isEmpty() || together && heard == null) {
                     throw new IOException("Could not connect. Turn the speaker off and on, and try again.");
                 }
+                if (together && heard == open.get(1)) Collections.swap(open, 0, 1);
                 s.handle = 0;
             }
-            Server.thread("speaker", this::send).setPriority(Thread.MAX_PRIORITY);
+            Server.thread("speaker", () -> send(null, null)).setPriority(Thread.MAX_PRIORITY);
         }
 
-        /** Hears what the speaker says on one channel, until it is closed. */
+        /** Hears what the speaker says on one of the two channels, until it is closed. */
         void listen(BluetoothSocket b) {
             Server.thread("listen", () -> {
-                byte[] in = new byte[1024];
-                try {
-                    for (int n; (n = b.getInputStream().read(in)) >= 0; ) {
-                        note(s, "< " + hex(Arrays.copyOf(in, n)));
-                        synchronized (Phone.this) {
-                            if (remote.contains(b)) {
-                                if (!closed) avrcp(s, Arrays.copyOf(in, n));
-                                continue;
-                            }
-                            if (heard == null) heard = b;
-                            if (b == open.get(0) && s.signal != null && !closed) avdtp(s, s.signal, Arrays.copyOf(in, n));
-                            Phone.this.notifyAll();
-                        }
-                    }
-                } catch (IOException | RuntimeException e) {
-                    // Closed, or nonsense.
-                }
-                if (remote.contains(b)) {
-                    s.control = null; // The music plays on
-                    shut(b);
-                } else {
-                    close();
-                }
+                read(b, p -> {
+                    if (heard == null) heard = b;
+                    Phone.this.notifyAll();
+                    // Some ask something at once. It has to wait until it is clear which channel is which.
+                    pause(() -> closed || s.signal != null, 5000);
+                    if (b == open.get(0) && s.signal != null && !closed) avdtp(s, s.signal, p);
+                    Phone.this.notifyAll();
+                });
+                close();
             });
         }
 
-        private void send() {
+        /** Hands over what arrives, with the outer class locked, until the channel is closed. */
+        private void read(BluetoothSocket b, Consumer<byte[]> to) {
+            byte[] in = new byte[1024];
+            try {
+                for (int n; (n = b.getInputStream().read(in)) >= 0; ) {
+                    byte[] p = Arrays.copyOf(in, n);
+                    note(s, "< " + hex(p));
+                    synchronized (Phone.this) {
+                        try {
+                            if (!closed) to.accept(p);
+                        } catch (RuntimeException e) {
+                            note(s, "nonsense: " + e);
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                note(s, "channel ended: " + e.getMessage());
+            }
+        }
+
+        /** Sends what is queued: signals and music, or for the remote control only its answers, so that neither waits for the other. */
+        private void send(BluetoothSocket remote, Channel c) {
+            ArrayDeque<byte[]> queue = remote == null ? s.queue : answers;
             try {
                 while (true) {
                     byte[] p = null;
                     synchronized (Phone.this) {
-                        while (!closed && (p = s.queue.poll()) == null) Phone.this.wait();
+                        while (!closed && (c == null || s.control == c) && (p = queue.poll()) == null) Phone.this.wait();
                     }
                     if (p == null) break;
-                    try {
-                        (p[0] == 2 ? remote.get(0) : open.get(p[0])).getOutputStream().write(p, 1, p.length - 1);
-                    } catch (IOException e) {
-                        note(s, "channel " + p[0] + " broke: " + e.getMessage());
-                        if (p[0] != 2) throw e;
-                    }
+                    (remote != null ? remote : open.get(p[0])).getOutputStream().write(p, 1, p.length - 1);
                 }
             } catch (IOException | InterruptedException | RuntimeException e) {
-                // Lost.
+                note(s, (remote == null ? "" : "remote ") + "channel broke: " + e.getMessage());
             }
-            close();
+            if (remote == null) close();
+            else shut(remote); // Its reader notices
         }
 
         void close() {
             synchronized (Phone.this) {
                 if (closed) return;
                 closed = true;
+                // Next time, begin with what worked.
+                if (together && s.played) plain.add(s);
+                else plain.remove(s);
                 for (BluetoothSocket b : sockets) shut(b);
                 links.remove(s, this);
                 if (s.handle >= 0) lost(s, 0);

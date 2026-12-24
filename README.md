@@ -31,9 +31,9 @@ Android it lets the screen turn off.
 
 ## Good to know
 
-- **A speaker stays silent or does not connect?** Tap **Copy a report** in Unison and paste it into an
-  [issue](https://github.com/Wardcode-frame/unison/issues). It holds your phone's model, the speakers' names and what
-  they answered.
+- **A speaker stays silent or does not connect?** Open **Logs** in Unison and download or copy them for an
+  [issue](https://github.com/Wardcode-frame/unison/issues). They cover the last 10 minutes and hold your phone's model,
+  the speakers' names and what they answered.
 - **Not every speaker allows this.** Unison tells you when one refuses. It may still play through a USB
   Bluetooth adapter (about $10) in the phone, with a Realtek RTL8761B chip, such as the TP-Link UB500. Plug it in, tap
   **Share music**, put the speaker in pairing mode and tap its name. Skip no-name "CSR" sticks: many are faulty copies.

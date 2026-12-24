@@ -11,6 +11,7 @@ public final class Tests {
         long start = System.nanoTime();
         frames();
         qr();
+        log();
         clock();
         stamp();
         for (double drift : new double[] {0, 100e-6, -100e-6}) sync(drift);
@@ -32,6 +33,22 @@ public final class Tests {
     static void eventually(BooleanSupplier ok, String what) throws Exception {
         for (int i = 0; i < 400 && !ok.getAsBoolean(); i++) Thread.sleep(5);
         check(ok.getAsBoolean(), what);
+    }
+
+    static void log() {
+        double now = Ws.now();
+        Log.add(now - 700_000, "too old");
+        Log.add(now - 500_000, "older");
+        Log.add("one 0A:1b:2c:3d:4e:5f\ntwo");
+        Log.turn("Music", true);
+        Log.turn("Music", true);
+        Log.turn("Music", false);
+        List<String> l = Log.lines();
+        check(l.size() == 5 && l.get(0).equals("older") && l.get(1).endsWith(" one (address)") && l.get(2).endsWith(" two")
+                && l.get(3).endsWith(" Music: true") && l.get(4).endsWith(" Music: false"), "log: " + l);
+        check(Log.lines(now + 599_000).size() == 4 && Log.lines(now + 700_000).isEmpty(), "the log forgets after ten minutes");
+        for (int i = 0; i < 7000; i++) Log.add("again");
+        check(Log.lines().size() == 6000, "the log stays small");
     }
 
     static void frames() throws Exception {
@@ -207,7 +224,7 @@ public final class Tests {
         check(Math.abs(e + 3) < 1, "trim ignored: " + e);
     }
 
-    static final class Log implements Client.Events {
+    static final class Heard implements Client.Events {
         volatile String state = "";
         volatile int volume = -1, trim, packets;
         volatile double lead;
@@ -231,7 +248,7 @@ public final class Tests {
         }
     }
 
-    static Client link(Server s, String key, String name, Log log) {
+    static Client link(Server s, String key, String name, Heard log) {
         Client c = new Client("127.0.0.1", s.port(), key, name, "id " + name, log);
         c.start();
         return c;
@@ -243,31 +260,31 @@ public final class Tests {
         check(new String(h.getInputStream().readAllBytes()).equals("<page>"), "page");
         check(((HttpURLConnection) new URL("http://127.0.0.1:" + s.port() + "/x").openConnection()).getResponseCode() == 404, "404");
 
-        Log[] logs = new Log[7];
+        Heard[] logs = new Heard[7];
         Client[] clients = new Client[7];
-        for (int i = 0; i < 5; i++) clients[i] = link(s, "secret", "Speaker " + i, logs[i] = new Log());
+        for (int i = 0; i < 5; i++) clients[i] = link(s, "secret", "Speaker " + i, logs[i] = new Heard());
         for (int i = 0; i < 5; i++) {
-            Log l = logs[i];
+            Heard l = logs[i];
             eventually(() -> l.state.equals("ok") && l.volume == 80, "linked");
         }
         // Each volume is its own.
         for (Server.Peer p : s.peers()) p.volume(10 * (p.name.charAt(8) - '0'));
         for (int i = 0; i < 5; i++) {
-            Log l = logs[i];
+            Heard l = logs[i];
             int want = 10 * i;
             eventually(() -> l.volume == want, "separate volume");
         }
         // A sixth is turned away for good.
-        clients[5] = link(s, "secret", "Speaker 5", logs[5] = new Log());
+        clients[5] = link(s, "secret", "Speaker 5", logs[5] = new Heard());
         eventually(() -> logs[5].state.equals("full") && !clients[5].isAlive(), "sixth refused");
 
         // A wrong key waits, hears nothing, and cannot take a sixth place either.
-        clients[6] = link(s, "guess", "Stranger", logs[6] = new Log());
+        clients[6] = link(s, "guess", "Stranger", logs[6] = new Heard());
         eventually(() -> logs[6].state.equals("wait"), "stranger waits");
         Thread.sleep(300); // Eight quick pings settle the clock.
         for (int i = 0; i < 5; i++) s.send(tone(0), 960, Ws.now() + 700);
         for (int i = 0; i < 5; i++) {
-            Log l = logs[i];
+            Heard l = logs[i];
             eventually(() -> l.packets == 5 && Math.abs(l.lead - 700) < 50, "audio reaches everyone");
         }
         check(logs[6].packets == 0, "audio leaked to a stranger");
@@ -277,7 +294,7 @@ public final class Tests {
         // Removing one makes room, and the removed one stays away.
         peer(s, "Speaker 0").remove();
         eventually(() -> logs[0].state.equals("no") && !clients[0].isAlive(), "removed");
-        clients[0] = link(s, "secret", "Speaker 0", logs[0] = new Log());
+        clients[0] = link(s, "secret", "Speaker 0", logs[0] = new Heard());
         eventually(() -> logs[0].state.equals("wait"), "removed device needs a new Allow");
         clients[0].close();
         check(stranger.allow(), "allowed after a place opened");
@@ -288,13 +305,13 @@ public final class Tests {
         eventually(() -> peer(s, "Speaker 1").volume == 33, "volume from receiver");
         clients[1].close();
         eventually(() -> s.peers().size() == 4, "left");
-        clients[1] = link(s, "secret", "Speaker 1", logs[1] = new Log());
+        clients[1] = link(s, "secret", "Speaker 1", logs[1] = new Heard());
         eventually(() -> logs[1].volume == 33, "volume remembered");
 
         // Another device with the same name keeps its own settings.
         clients[1].close();
         eventually(() -> s.peers().size() == 4, "left again");
-        Log twin = new Log();
+        Heard twin = new Heard();
         Client other = new Client("127.0.0.1", s.port(), "secret", "Speaker 1", "another id", twin);
         other.start();
         eventually(() -> twin.volume == 80, "own settings");
@@ -338,8 +355,11 @@ public final class Tests {
         FakeAdapter a = new FakeAdapter();
         FakeAdapter.Speaker one = new FakeAdapter.Speaker(1, "New one"), two = new FakeAdapter.Speaker(2, "Old one");
         two.old = true;
+        one.eager = true;
         a.speakers.addAll(List.of(one, two));
         Bt bt = a.bt = new Bt(a, "", () -> {});
+        List<Integer> buttons = new java.util.concurrent.CopyOnWriteArrayList<>();
+        bt.pressed = buttons::add;
         bt.start();
         eventually(() -> bt.ready, "adapter starts: " + bt.problem);
         bt.scan();
@@ -362,7 +382,10 @@ public final class Tests {
         // The first said it holds sound for 300 ms. The second said nothing, so 200 ms is assumed.
         check(Math.abs(first.next() - second.next() - 100) < 40, "each speaker's own delay counts");
         eventually(() -> one.packets.size() > 8 && two.packets.size() > 8, "both play");
-        eventually(() -> one.playing && two.playing && one.replies == 5 && two.replies == 5, "both hear that music plays");
+        eventually(() -> one.playing && two.playing && one.replies == 11 && two.replies == 11, "both hear that music plays");
+        check(buttons.equals(List.of(Bt.PAUSE, Bt.PAUSE)), "buttons: " + buttons);
+        eventually(() -> one.records == 3 && two.records == 3, "both learn what this is");
+        eventually(() -> one.single, "of two remote controls, one is closed");
         for (FakeAdapter.Speaker s : List.of(one, two)) {
             int sequence = -1, time = 0;
             for (byte[] p : s.packets) {
@@ -379,7 +402,9 @@ public final class Tests {
         eventually(() -> Double.isNaN(second.next()), "one stops");
         check(second.state == Bt.State.READY && !Double.isNaN(first.next()), "and stays connected while the other plays on");
         eventually(() -> two.paused && !one.paused, "and hears that it stopped");
-        check(bt.report().contains("Old one: plays") && !bt.report().contains("020304"), "the report tells what happened, without addresses");
+        bt.status();
+        String log = String.join("\n", Log.lines());
+        check(log.contains("Old one: plays") && log.contains("Old one: READY") && log.contains("loudest 0%") && !log.contains("020304"), "the log tells what happened, without addresses");
         Player again = new Player(second);
         again.start();
         eventually(() -> !Double.isNaN(second.next()) && two.starts > before, "and starts again");
@@ -411,6 +436,7 @@ public final class Tests {
         // A speaker that disappears in the middle of a long stretch of music
         Bt.Sink left = next.sinks.get(0);
         short[] music = new short[2 * 2000000];
+        Arrays.fill(music, (short) -16384);
         eventually(() -> {
             left.write(music, 480);
             return !Double.isNaN(left.next());
@@ -422,6 +448,8 @@ public final class Tests {
         int heard = one.packets.size();
         writer.start();
         eventually(() -> one.packets.size() > heard, "plays on");
+        next.status();
+        check(String.join("\n", Log.lines()).contains("loudest 50%"), "the log tells how loud the music is");
         b.vanish(one);
         eventually(() -> writer.getState() == Thread.State.TIMED_WAITING || !writer.isAlive(), "writes on");
         check(crash[0] == null && left.state == Bt.State.CONNECTING, "a speaker lost while playing: " + crash[0]);

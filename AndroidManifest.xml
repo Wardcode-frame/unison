@@ -48,6 +48,10 @@
                 android:resource="@xml/usb" />
         </activity>
 
+        <activity
+            android:name="unison.Logs"
+            android:exported="false" />
+
         <service
             android:name="unison.Session"
             android:exported="false"

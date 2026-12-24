@@ -28,6 +28,7 @@ public final class Session extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private boolean queued, quitting;
+    private int ticks;
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifi;
 
@@ -105,6 +106,7 @@ public final class Session extends Service {
     }
 
     private void foreground(String text, int type) {
+        Log.add(text);
         ended = null;
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("on", "Playing", NotificationManager.IMPORTANCE_LOW));
@@ -134,9 +136,24 @@ public final class Session extends Service {
         if (server != null) {
             adapter();
             watch();
+            log();
         }
         changed();
         main.postDelayed(this::tick, 1000);
+    }
+
+    /** Notes what is new, and every ten seconds how the speakers do. */
+    private void log() {
+        BluetoothAdapter radio = radio(this);
+        Log.turn("Android's Bluetooth", radio != null && radio.isEnabled() ? "on" : "off");
+        Log.turn("Hears music", hearing());
+        Log.turn("Music app muted", synced());
+        Log.turn("Music app forbids capture", blocked);
+        StringBuilder b = new StringBuilder();
+        for (Local l : locals.values()) b.append(l.name).append(l.player != null ? " (plays) " : l.on ? " (waits) " : " (off) ");
+        Log.turn("Outputs", b);
+        Log.turn("Linked devices", server.peers().size());
+        if (bt != null && ticks++ % 10 == 0) bt.status();
     }
 
     /** Refreshes the screen soon. Safe from any thread. */
@@ -153,6 +170,7 @@ public final class Session extends Service {
 
     private void fail(String why) {
         if (quitting) return;
+        Log.add("Stopped: " + why);
         ended = why;
         stopSelf();
     }
@@ -160,6 +178,7 @@ public final class Session extends Service {
     /** Stops because the user asked. Android then ends the capture too, which needs no explaining. */
     void quit() {
         quitting = true;
+        Log.add("Stopped by hand");
         stopSelf();
     }
 
@@ -298,6 +317,7 @@ public final class Session extends Service {
                 }, 3500);
             }
         }));
+        bt.pressed = this::pressed;
         if (back == null) {
             back = new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent i) {
@@ -314,14 +334,27 @@ public final class Session extends Service {
 
     /** Presses play in the music app. */
     private void play() {
+        press(KeyEvent.KEYCODE_MEDIA_PLAY);
+    }
+
+    private void press(int key) {
+        Log.add("Tells the music app: " + KeyEvent.keyCodeToString(key));
         AudioManager am = getSystemService(AudioManager.class);
-        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY));
-        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY));
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+    }
+
+    /** Someone pressed a button on a speaker. */
+    private void pressed(int key) {
+        main.post(() -> press(key == Bt.NEXT ? KeyEvent.KEYCODE_MEDIA_NEXT : key == Bt.PREVIOUS ? KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                // The speaker goes on playing silence, so with a single button it always says "pause".
+                : key == Bt.PLAY || !hearing() ? KeyEvent.KEYCODE_MEDIA_PLAY : KeyEvent.KEYCODE_MEDIA_PAUSE));
     }
 
     /** Leaves the phone's Bluetooth to Android again. */
     void normal() {
         if (!(bt instanceof Phone)) return;
+        Log.add("Back to Android's own Bluetooth");
         bt.close();
         bt = null;
         outputs();
@@ -353,6 +386,7 @@ public final class Session extends Service {
                     }
                     outputs();
                 }));
+                bt.pressed = this::pressed;
                 usb.read(bt);
                 bt.start();
             } catch (IOException e) {
