@@ -362,6 +362,7 @@ public final class Tests {
         // The first said it holds sound for 300 ms. The second said nothing, so 200 ms is assumed.
         check(Math.abs(first.next() - second.next() - 100) < 40, "each speaker's own delay counts");
         eventually(() -> one.packets.size() > 8 && two.packets.size() > 8, "both play");
+        eventually(() -> one.playing && two.playing && one.replies == 5 && two.replies == 5, "both hear that music plays");
         for (FakeAdapter.Speaker s : List.of(one, two)) {
             int sequence = -1, time = 0;
             for (byte[] p : s.packets) {
@@ -377,6 +378,8 @@ public final class Tests {
         int before = two.starts;
         eventually(() -> Double.isNaN(second.next()), "one stops");
         check(second.state == Bt.State.READY && !Double.isNaN(first.next()), "and stays connected while the other plays on");
+        eventually(() -> two.paused && !one.paused, "and hears that it stopped");
+        check(bt.report().contains("Old one: plays") && !bt.report().contains("020304"), "the report tells what happened, without addresses");
         Player again = new Player(second);
         again.start();
         eventually(() -> !Double.isNaN(second.next()) && two.starts > before, "and starts again");

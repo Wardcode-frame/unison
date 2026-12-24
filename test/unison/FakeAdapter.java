@@ -12,7 +12,9 @@ final class FakeAdapter implements Bt.Port {
         /** Too old to know "get all capabilities" and delay reports. */
         boolean old;
         byte[] key;
-        int handle, there, media, sdp, starts;
+        int handle, there, media, remote, sdp, starts, replies;
+        /** Whether it has heard that music plays, and that it does not. Some stay silent until then. */
+        volatile boolean playing, paused;
         String record;
         /** Everything played. */
         final List<byte[]> packets = new CopyOnWriteArrayList<>();
@@ -126,7 +128,7 @@ final class FakeAdapter implements Bt.Port {
                 event(0x0f, 0, 1, 6, 4);
                 for (Speaker f : speakers) {
                     if (f.handle == 0 || (f.handle & 255) != p[0]) continue;
-                    f.handle = f.there = f.media = 0;
+                    f.handle = f.there = f.media = f.remote = 0;
                     event(0x05, 0, p[0] & 255, 1, 0x16);
                 }
                 break;
@@ -162,6 +164,11 @@ final class FakeAdapter implements Bt.Port {
         }
     }
 
+    /** Asks to be told when the music starts or stops. */
+    private static byte[] watch() {
+        return b(0x10, 0x11, 0x0e, 3, 0x48, 0, 0, 0x19, 0x58, 0x31, 0, 0, 5, 1, 0, 0, 0, 0);
+    }
+
     /** Sends one L2CAP packet, in two pieces to be awkward. */
     private void say(Speaker s, int cid, Object... data) {
         byte[] p = b(data), all = b(p.length & 255, p.length >> 8, cid, 0, p);
@@ -184,6 +191,17 @@ final class FakeAdapter implements Bt.Port {
             s.packets.add(p);
         } else if (cid == 0x80) {
             answer(s, p[0] & 0xf0, p[1], p);
+        } else if (cid == 0x82) {
+            String got = HexFormat.of().formatHex(p);
+            if (got.equals("12110e0f4800001958310000020102") || got.equals("12110e0f4800001958310000020101")) s.playing |= got.endsWith("1");
+            else if (got.equals("12110e0d4800001958310000020101") || got.equals("12110e0d4800001958310000020102")) {
+                if (got.endsWith("1")) s.playing = true;
+                else s.paused = true;
+                say(s, s.remote, watch()); // As the standard asks, it has to ask again
+            } else if (!got.equals("22110e0c4800001958100000050201001958") && !got.equals("22110e0c48000019581000000403020102")
+                    && !got.equals("32110e0cff3007480019 58".replace(" ", "")) && !got.equals("42110e08487f0102") && !got.equals("531234")) {
+                faults.add("odd remote control answer " + got);
+            } else s.replies++;
         } else if (cid == 0x77) {
             // Only what was asked for, and never more than fits
             String got = HexFormat.of().formatHex(p, 5, p.length);
@@ -199,15 +217,25 @@ final class FakeAdapter implements Bt.Port {
                 else if (!s.record.startsWith("353a35380900000a00010001") || !s.record.endsWith("090311090001") || s.record.length() != 120) faults.add("odd SDP record " + s.record);
             }
         } else if (p[0] == 2) { // Opens a channel: the first is for signals, the second for music
-            int here = s.there == 0 ? 0x80 : 0x81;
-            if (here == 0x80) s.there = p[6];
+            int here = p[4] == 23 ? 0x82 : s.there == 0 ? 0x80 : 0x81;
+            if (here == 0x82) s.remote = p[6];
+            else if (here == 0x80) s.there = p[6];
             else s.media = p[6];
             say(s, 1, 3, (int) p[1], 8, 0, here, 0, (int) p[6], 0, 0, 0, 0, 0);
             say(s, 1, 4, 50, 8, 0, (int) p[6], 0, 0, 0, 1, 2, 0x7f, 3); // 895 bytes at most
             say(s, 1, 4, 51, 8, 0, (int) p[6], 0, 0, 0, 0x90, 0xfe, 0, 0); // Nonsense, which must do no harm
         } else if (p[0] == 4) {
-            int there = p[4] == (byte) 0x80 ? s.there : p[4] == (byte) 0x81 ? s.media : 0;
+            int there = p[4] == (byte) 0x80 ? s.there : p[4] == (byte) 0x81 ? s.media : p[4] == (byte) 0x82 ? s.remote : 0;
             if (there != 0) say(s, 1, 5, (int) p[1], 6, 0, there, 0, 0, 0, 0, 0);
+            if (there != 0 && there == s.remote) {
+                say(s, there, 0x20, 0x11, 0x0e, 1, 0x48, 0, 0, 0x19, 0x58, 0x10, 0, 0, 1, 2); // What can you do?
+                say(s, there, 0x20, 0x11, 0x0e, 1, 0x48, 0, 0, 0x19, 0x58, 0x10, 0, 0, 1, 3);
+                say(s, there, 0x30, 0x11, 0x0e, 1, 0xff, 0x30, 7, 255, 255, 255, 255);
+                say(s, there, 0x40, 0x11, 0x0e, 0, 0x48, 0x7f, 1, 2); // Nonsense
+                say(s, there, 0x50, 0x12, 0x34, 0); // Cut short
+                say(s, there, 0x50, 0x12, 0x34, 0, 0, 0); // Another service
+                say(s, there, watch());
+            }
         } else if (p[0] == 3 && p[1] == 99) {
             if (p[8] != 0) faults.add("SDP refused");
             else say(s, s.sdp = p[4], 6, 0, 1, 0, 13, 0x35, 3, 0x19, 0x11, 0x0a, 2, 0, 0x35, 3, 9, 0, 9, 0);

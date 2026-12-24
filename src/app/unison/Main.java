@@ -440,6 +440,10 @@ public final class Main extends Activity {
             } else {
                 text(c, s.trouble() != null ? s.trouble() : s.bt.ready ? "Android's own Bluetooth is off while Unison uses it." : "Getting ready…",
                         14, R.color.dim, false);
+                button(c, "Copy a report", false, v -> {
+                    getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Unison", report(s)));
+                    toast("Copied. Paste it where you want to send it.");
+                });
                 button(c, "Back to normal Bluetooth", false, v -> {
                     s.normal();
                     bluetooth(4);
@@ -460,6 +464,17 @@ public final class Main extends Activity {
             if (s.bt.scanning) text(c, "Searching…", 14, R.color.dim, false);
             else button(c, "Search", false, v -> s.bt.scan());
         }
+    }
+
+    /** What went on with the speakers, for whoever looks into a problem. */
+    private String report(Session s) {
+        String version = "";
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException e) {
+            // This app is installed.
+        }
+        return "Unison " + version + ", " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + " " + Build.ID + "\n" + (s.bt == null ? "" : s.bt.report());
     }
 
     private void joined(Session s) {

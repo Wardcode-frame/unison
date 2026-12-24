@@ -286,7 +286,7 @@ public final class Session extends Service {
         if (bt != null) bt.close();
         boolean[] paused = {resume};
         Phone[] made = new Phone[1];
-        bt = made[0] = new Phone(radio(this), speakers, () -> main.post(() -> {
+        bt = made[0] = new Phone(this, radio(this), speakers, () -> main.post(() -> {
             if (bt != made[0]) return;
             outputs();
             for (Bt.Sink s : bt.sinks) {

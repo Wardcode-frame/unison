@@ -58,6 +58,11 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
 - For a speaker that does not list it, Android refuses the socket, and that refusal switches every other socket waiting
   for the same new link to basic mode. So Unison opens three at once: one is refused, two become signals and music.
   The music channel then opens before AVDTP asks for it, which only works if the speaker puts up with that.
+- That only works while the link is not up yet, and Android keeps a link for four seconds after its last use. So Unison
+  waits for the broadcast that says it is down. On a link that is up, Android refuses the socket without telling the app,
+  so every attempt also has a time limit.
+- Some speakers accept the music but stay silent until the remote control's channel (AVRCP, PSM 23) says that it plays.
+  Unison opens that too, and answers what a speaker asks a music player.
 - Unison lets go of the channels as soon as Bluetooth starts turning on, before Android's music service wants them.
 
 **A USB adapter** (`Usb.java`). Unison moves HCI packets over Android's USB host API, with no root, and does pairing,

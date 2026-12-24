@@ -1,6 +1,7 @@
 package unison;
 
 import android.bluetooth.*;
+import android.content.*;
 import android.net.LocalSocket;
 import android.util.Property;
 import java.io.*;
@@ -20,10 +21,38 @@ final class Phone extends Bt {
     private static final int AWAKE = 15;
     private final BluetoothAdapter radio;
     private final Map<Sink, Link> links = new HashMap<>();
+    private final Context context;
+    /** The speakers that only know the plain mode, so that no channel can be added to a link that is up. */
+    private final Set<Sink> plain = Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+    /** The speakers with a radio link, and all that had one. */
+    private final Set<String> up = new HashSet<>(), seen = new HashSet<>();
+    private final BroadcastReceiver acl = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            // Bluetooth Low Energy, which speakers use for their own app, does not count.
+            if (d == null || i.getIntExtra("android.bluetooth.device.extra.TRANSPORT", 1) == 2) return;
+            synchronized (Phone.this) {
+                if (i.getAction().endsWith("ACL_CONNECTED")) {
+                    up.add(d.getAddress());
+                    seen.add(d.getAddress());
+                } else {
+                    up.remove(d.getAddress());
+                }
+                Phone.this.notifyAll();
+            }
+        }
+    };
 
-    Phone(BluetoothAdapter radio, String speakers, Runnable changed) {
+    Phone(Context context, BluetoothAdapter radio, String speakers, Runnable changed) {
         super(null, speakers, changed);
+        this.context = context;
         this.radio = radio;
+        IntentFilter f = new IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED);
+        f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+        // The same, as some versions of Android call it while Bluetooth is off.
+        f.addAction("android.bluetooth.adapter.action.BLE_ACL_CONNECTED");
+        f.addAction("android.bluetooth.adapter.action.BLE_ACL_DISCONNECTED");
+        context.registerReceiver(acl, f);
     }
 
     /** The speakers paired with this phone, in the form the constructor wants. Only while Bluetooth is on. */
@@ -51,7 +80,10 @@ final class Phone extends Bt {
     /** Finds a method that Android has but does not list for apps, or null. */
     private static Method hidden(Class<?> c, String name) {
         try {
-            for (Method m : Property.of(Class.class, Method[].class, "DeclaredMethods").get(c)) if (m.getName().equals(name)) return m;
+            for (Method m : Property.of(Class.class, Method[].class, "DeclaredMethods").get(c)) {
+                // One takes the channel's number, the others nothing.
+                if (m.getName().equals(name) && m.getParameterCount() == (name.equals("createL2capSocket") ? 1 : 0)) return m;
+            }
         } catch (RuntimeException e) {
             // Not on this phone.
         }
@@ -82,17 +114,26 @@ final class Phone extends Bt {
         synchronized (this) {
             s.clear();
             links.put(s, l);
+            if (!l.linked()) seen.remove(l.device.getAddress());
         }
         try {
             double start = Ws.now();
-            if (!l.open(1)) {
+            if (plain.contains(s) || !l.open(1, AVDTP)) {
+                boolean there;
+                synchronized (this) {
+                    there = plain.contains(s) || seen.contains(l.device.getAddress());
+                }
                 // A speaker that does not answer at all takes five seconds.
-                if (Ws.now() - start > 4500) throw new IOException("Not found. Turn the speaker on, and disconnect it from other phones.");
+                if (!there && Ws.now() - start > 4500) throw new IOException("Not found. Turn the speaker on, and disconnect it from other phones.");
                 // Android asks for a transfer mode that this speaker does not know, and gives up. That also makes it
                 // use the plain mode for whatever else is waiting for the same link, so once the link is down, let
                 // the channels for signals and music wait behind a third.
-                pause(() -> l.closed, 5000);
-                l.open(3);
+                l.settle();
+                // The remote control needs the same. Leave it out the second time, in case it is what bothers the speaker.
+                Thread t = s.spare > 0 ? Server.thread("remote", () -> l.open(2, AVCTP)) : null;
+                l.open(3, AVDTP);
+                if (t != null) Server.join(t, 15000);
+                if (!l.open.isEmpty()) plain.add(s);
             }
             l.start();
         } catch (IOException e) {
@@ -101,14 +142,33 @@ final class Phone extends Bt {
         }
     }
 
-    @Override Channel channel(Sink s) throws IOException {
+    @Override void note(Sink s, String what) {
+        super.note(s, what);
+        android.util.Log.i("Unison", s.name + ": " + what);
+    }
+
+    @Override int spare() {
+        return 1;
+    }
+
+    @Override Channel channel(Sink s, int psm) throws IOException {
         Link l;
         synchronized (this) {
             l = links.get(s);
         }
         if (l == null) return null;
+        if (psm == AVCTP) {
+            if (l.remote.isEmpty() && (plain.contains(s) || !l.open(1, AVCTP))) return null;
+            Channel c = new Channel(psm, 0);
+            c.there = 2;
+            synchronized (this) {
+                s.control = c;
+            }
+            l.listen(l.remote.get(0));
+            return c;
+        }
         if (s.signal != null && l.open.size() < 2) {
-            if (!l.open(1)) throw new IOException(refusal());
+            if (plain.contains(s) || !l.open(1, AVDTP)) throw new IOException(refusal());
             l.listen(l.open.get(1));
         }
         // The number says which socket.
@@ -121,6 +181,7 @@ final class Phone extends Bt {
 
     @Override synchronized void packet(Sink s, int cid, byte[] p) {
         if (s.handle < 0) return;
+        if (cid != 1) note(s, "> " + hex(p));
         s.queue.add(join(cid, p));
         notifyAll();
     }
@@ -137,6 +198,7 @@ final class Phone extends Bt {
     @Override void shut() {
         for (Sink s : sinks) drop(s);
         awake(radio, false);
+        context.unregisterReceiver(acl);
     }
 
     /** The connection to one speaker. */
@@ -145,6 +207,8 @@ final class Phone extends Bt {
         final BluetoothDevice device;
         /** First the one for signals, then the one for music. */
         final List<BluetoothSocket> open = new CopyOnWriteArrayList<>();
+        /** The remote control's. */
+        final List<BluetoothSocket> remote = new CopyOnWriteArrayList<>();
         /** Those that are not open yet too. Guarded by the outer class, like {@link #closed}. */
         private final List<BluetoothSocket> sockets = new ArrayList<>();
         volatile boolean closed;
@@ -157,31 +221,62 @@ final class Phone extends Bt {
         }
 
         /** Opens so many channels at the same moment. False if none succeeded. */
-        boolean open(int n) {
-            int before = open.size();
-            Thread[] all = new Thread[n];
+        boolean open(int n, int psm) {
+            List<BluetoothSocket> to = psm == AVCTP ? remote : open;
+            int before = to.size();
+            List<Thread> all = new ArrayList<>();
+            List<BluetoothSocket> waiting = new CopyOnWriteArrayList<>();
+            // Finding a speaker takes up to five seconds, and a channel to one that is linked much less.
+            double end = Ws.now() + (linked() ? 6000 : 15000);
             for (int i = 0; i < n; i++) {
-                all[i] = Server.thread("connect", () -> {
-                    BluetoothSocket b = (BluetoothSocket) call(hidden(BluetoothDevice.class, "createL2capSocket"), device, AVDTP);
+                all.add(Server.thread("connect", () -> {
+                    BluetoothSocket b = (BluetoothSocket) call(hidden(BluetoothDevice.class, "createL2capSocket"), device, psm);
                     synchronized (Phone.this) {
                         if (b == null || closed) return;
                         sockets.add(b);
+                        waiting.add(b);
                     }
+                    double start = Ws.now();
+                    String how = "open";
                     try {
                         b.connect();
                         narrow(b);
-                        open.add(b);
+                        if (waiting.remove(b)) to.add(b);
+                        else throw new IOException("too late");
                     } catch (IOException | RuntimeException e) {
+                        waiting.remove(b);
                         shut(b);
+                        how = String.valueOf(e.getMessage());
                     }
-                });
+                    note(s, "channel " + psm + " after " + Math.round(Ws.now() - start) + " ms: " + how);
+                }));
             }
-            try {
-                for (Thread t : all) t.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            for (Thread t : all) Server.join(t, (long) Math.max(1, end - Ws.now()));
+            // Android does not always tell that it refused one, so it would wait forever.
+            for (BluetoothSocket b : waiting) {
+                if (!waiting.remove(b)) continue;
+                note(s, "channel " + psm + " never answered");
+                shut(b);
             }
-            return !closed && open.size() > before;
+            return !closed && to.size() > before;
+        }
+
+        /** Whether the radio link to the speaker is up. */
+        boolean linked() {
+            synchronized (Phone.this) {
+                return up.contains(device.getAddress());
+            }
+        }
+
+        /** Waits until the link is down. Android keeps it for four seconds after its last use, by either side. */
+        void settle() {
+            boolean known;
+            synchronized (Phone.this) {
+                known = plain.contains(s) || seen.contains(device.getAddress());
+            }
+            boolean down = known ? !linked() || pause(() -> closed || !linked(), 20000) : pause(() -> closed, 9000);
+            pause(() -> closed, 500); // The speaker needs a moment too
+            note(s, "link down: " + (known ? down : "unknown"));
         }
 
         /** Keeps little under way, so that a bad moment makes a short gap instead of a lasting delay. */
@@ -225,7 +320,12 @@ final class Phone extends Bt {
                 byte[] in = new byte[1024];
                 try {
                     for (int n; (n = b.getInputStream().read(in)) >= 0; ) {
+                        note(s, "< " + hex(Arrays.copyOf(in, n)));
                         synchronized (Phone.this) {
+                            if (remote.contains(b)) {
+                                if (!closed) avrcp(s, Arrays.copyOf(in, n));
+                                continue;
+                            }
                             if (heard == null) heard = b;
                             if (b == open.get(0) && s.signal != null && !closed) avdtp(s, s.signal, Arrays.copyOf(in, n));
                             Phone.this.notifyAll();
@@ -234,7 +334,12 @@ final class Phone extends Bt {
                 } catch (IOException | RuntimeException e) {
                     // Closed, or nonsense.
                 }
-                close();
+                if (remote.contains(b)) {
+                    s.control = null; // The music plays on
+                    shut(b);
+                } else {
+                    close();
+                }
             });
         }
 
@@ -246,7 +351,12 @@ final class Phone extends Bt {
                         while (!closed && (p = s.queue.poll()) == null) Phone.this.wait();
                     }
                     if (p == null) break;
-                    open.get(p[0]).getOutputStream().write(p, 1, p.length - 1);
+                    try {
+                        (p[0] == 2 ? remote.get(0) : open.get(p[0])).getOutputStream().write(p, 1, p.length - 1);
+                    } catch (IOException e) {
+                        note(s, "channel " + p[0] + " broke: " + e.getMessage());
+                        if (p[0] != 2) throw e;
+                    }
                 }
             } catch (IOException | InterruptedException | RuntimeException e) {
                 // Lost.
