@@ -3,7 +3,8 @@ package unison;
 /**
  * Counts how many packets may still wait in a queue that nobody can look into. All it has to go by are questions that
  * overtake whatever waits, one at a time: at least one packet goes out for each that is answered. Answers that come as
- * fast as usual on average mean that nothing waits, because a question would have to wait for a packet as well then.
+ * fast as usual on average mean that nothing waits, because a question would have to wait for a packet as well then. The
+ * more they differ anyway, the more an average may be off.
  */
 public final class Count {
     /** So many packets may be unaccounted for. */
@@ -18,6 +19,8 @@ public final class Count {
     public double usual;
     /** Whether to ask without a break. */
     public boolean busy;
+    /** How far an answer is from that on average. */
+    private double spread;
     private double sum, recent;
     private int measured, asked;
 
@@ -29,6 +32,7 @@ public final class Count {
 
     /** Takes an answer from a time when nothing waits. */
     public void measure(double took) {
+        if (measured > 0) spread += (Math.abs(took - usual) - spread) / measured;
         sum += took;
         usual = sum / ++measured;
     }
@@ -55,12 +59,13 @@ public final class Count {
             if (measured > 5) doubts = asked = 0;
         }
         // The first one after a break may have been lucky.
-        if (busy && usual > 0) recent += (Math.min(took, usual + 40) - recent) / Math.min(++asked, 10);
+        if (busy && usual > 0) recent += (Math.min(took, usual + 40 + 4 * spread) - recent) / Math.min(++asked, 10);
         else asked = 0;
-        if (asked > 3 && recent < usual + Math.max(7, Math.min(10, 20 - usual))) {
+        if (asked > 3 && recent < usual + Math.max(7, Math.min(10, 20 - usual)) + spread / 2) {
             sure = before;
             doubts = 0;
-            usual += (recent - usual) * (recent < usual ? .25 : .05);
+            usual += (recent - usual) * .05;
+            spread += (Math.min(Math.abs(took - usual), 3 * spread + 5) - spread) * .05;
         } else {
             sure = Math.min(before, sure + 1);
             if (before >= room) doubts++;

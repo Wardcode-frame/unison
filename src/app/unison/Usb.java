@@ -6,6 +6,7 @@ import android.hardware.usb.*;
 import android.os.Build;
 import java.io.*;
 import java.net.URL;
+import java.net.URLConnection;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.security.*;
@@ -180,10 +181,15 @@ final class Usb implements Bt.Port {
             if (genuine(kept)) return kept;
         }
         byte[] b;
-        try (InputStream i = new URL(FIRMWARE).openStream()) {
+        try {
+            URLConnection c = new URL(FIRMWARE).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(15000);
+            InputStream i = c.getInputStream();
             ByteArrayOutputStream o = new ByteArrayOutputStream();
             byte[] part = new byte[8192];
             for (int n; (n = i.read(part)) > 0 && o.size() < 1 << 20; ) o.write(part, 0, n);
+            i.close();
             b = o.toByteArray();
         } catch (IOException e) {
             b = new byte[0];

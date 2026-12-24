@@ -354,17 +354,17 @@ public final class Tests {
     }
 
     /**
-     * Plays a minute over a radio with one buffer, where each packet takes so long, and gives back how many packets were
+     * Plays some minutes over a radio with one buffer, where each packet takes so long, and gives back how many packets were
      * skipped, the longest time without one in ms, that after the first 15 seconds, and how many waited at most.
      */
-    static int[] radio(int answer, int jitter, int learnt, double packet, int seed) {
+    static int[] radio(int answer, int jitter, int learnt, double packet, int seed, int minutes) {
         Random random = new Random(seed);
         Count c = new Count();
         for (int i = 0; i < 8; i++) c.measure(learnt + random.nextInt(jitter + 1));
         int sent = 0, held = 0, inside = 0, before = 0, room = c.begin(0), asked = 0, answered = -1, last = 0;
         int skipped = 0, gap = 0, later = 0, most = 0, frames = 8;
         double free = 0, next = 0;
-        for (int now = 0; now < 60000; now++) {
+        for (int now = 0; now < minutes * 60000; now++) {
             if (now >= next) {
                 // As Bt does it: skip what the radio has no time for, and make larger packets from then on.
                 if (held > 13) {
@@ -406,18 +406,18 @@ public final class Tests {
     static void counts() {
         for (int answer : new int[] {5, 12, 20, 35, 60}) {
             for (int jitter : new int[] {0, 8, 30}) {
-                for (int seed = 0; seed < 50; seed++) {
-                    int[] r = radio(answer, jitter, answer, 4, seed);
-                    check(r[0] < 150 && r[1] < 150, "a good radio plays on: " + answer + " + " + jitter + " ms, " + seed + ", " + Arrays.toString(r));
+                for (int seed = 0; seed < 20; seed++) {
+                    int[] r = radio(answer, jitter, answer, 4, seed, 3);
+                    check(r[0] == 0, "a good radio plays on: " + answer + " + " + jitter + " ms, " + seed + ", " + Arrays.toString(r));
                 }
             }
             // Between these are some that it can't tell, if the speaker is slow. Then Phone notices the full channel.
             for (int packet : new int[] {30, 80}) {
-                int[] r = radio(answer, 0, answer, packet, 1);
+                int[] r = radio(answer, 0, answer, packet, 1, 1);
                 check(r[3] < 120, "Android's queue never fills up: " + answer + ", " + packet + " ms, " + Arrays.toString(r));
             }
         }
-        int[] r = radio(40, 0, 10, 4, 1);
+        int[] r = radio(40, 0, 10, 4, 1, 1);
         check(r[1] < 6000 && r[2] < 100, "a speaker that became slower pauses once: " + Arrays.toString(r));
     }
 
