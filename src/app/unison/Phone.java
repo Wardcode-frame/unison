@@ -507,15 +507,16 @@ final class Phone extends Bt {
                 watched = true;
             }
             // One with only the plain mode never answers this. A single miss may just be a bad moment.
-            List<Double> usual = new ArrayList<>();
-            for (int i = 0; !closed && i < 7 && usual.size() < 5 && (!usual.isEmpty() || i < 2); i++) {
+            List<Double> last = new ArrayList<>();
+            for (int i = 0; !closed && i < 7 && last.size() < 4 && (!last.isEmpty() || i < 2); i++) {
                 double t = ping(device, 2500);
                 note(s, "refuses after " + Math.round(t));
-                if (t >= FAST) usual.add(t);
+                if (t >= FAST) last.add(t);
             }
             Server.thread("ping", () -> {
                 double answered = 0, normal = 0;
                 int late = 0, good = 0, doubts = 0, missed = 0, sure = 0;
+                boolean burst = false, empty = false;
                 while (!closed) {
                     if (!deaf) {
                         pause(() -> closed || deaf, 1000);
@@ -524,7 +525,7 @@ final class Phone extends Bt {
                     int before = sent;
                     if (answered == 0) answered = Ws.now();
                     // One that did not answer three times more cannot be watched, so it plays without a limit.
-                    boolean free = normal == 0 && usual.isEmpty() && missed > 2;
+                    boolean free = normal == 0 && last.isEmpty() && missed > 2;
                     if (free || room == Integer.MAX_VALUE) {
                         sure = before - CHECK; // What it got until now may still wait
                         allow(free ? Integer.MAX_VALUE : before);
@@ -536,33 +537,44 @@ final class Phone extends Bt {
                         good = 0;
                         // A link that is gone ends by itself after 20 seconds. One that stays without a word is no use.
                         if (!free && Ws.now() - answered > 30000) {
-                            note(s, "silent");
+                            note(s, "never answered");
                             close();
                         }
                     } else {
+                        free = false;
                         answered = Ws.now();
-                        // Doubts for so long that it may just have become slower. Once nothing can wait any more, see.
-                        boolean rests = doubts > 200;
-                        if (rests ? sure >= before : normal == 0) usual.add(t);
-                        if (usual.size() > 4) {
-                            Collections.sort(usual);
-                            t = usual.get(2);
-                            // Much slower than that is no habit, but a bad connection.
-                            if (normal == 0 || t < normal + 40) normal = t;
-                            note(s, "usual: " + Math.round(normal));
-                            usual.clear();
-                            doubts = 0;
+                        // Doubts for so long may just mean that it became slower. Once nothing can wait any more, see.
+                        if (!empty && doubts > 80 && sure >= before) {
+                            empty = true;
+                            last.clear();
                         }
-                        normal = Math.min(normal, normal * .95 + t * .05);
-                        boolean lazy = normal > 60;
-                        // While music waits, the radio is full of it, so an answer takes at least as much longer as one
-                        // packet does, and that is more than the 21 ms between two, or none would wait.
-                        good = normal > 0 && t < (lazy ? normal * 2 : normal + 19) ? good + 1 : 0;
+                        last.add(t);
+                        if (last.size() >= (empty || normal == 0 ? 5 : 15)) {
+                            Collections.sort(last);
+                            double middle = last.get(last.size() / 2);
+                            // Much slower than before is no habit, but a bad connection.
+                            if (normal == 0 || middle < normal || empty && middle < normal + 40) normal = middle;
+                            if (empty) {
+                                doubts = 0;
+                                empty = false;
+                            }
+                            s.usual = (int) middle;
+                            last.clear();
+                        }
+                        // While music waits, the radio is full of it, so a question right after the last one waits for
+                        // at least a packet. That takes longer than the 21 ms between two, or none would wait.
+                        double quick = normal > 60 ? normal * 1.5 : Math.max(normal + 4, Math.min(normal + 13, 20));
+                        good = burst && normal > 0 && t < quick ? good + 1 : 0;
                         // The question overtakes music that waits, but for each that is answered, at least one goes out.
                         sure = good > 3 ? before : Math.min(before, sure + 1);
-                        if (good > 3) doubts = 0;
-                        else if (before >= room) doubts++;
-                        if (doubts <= 200) allow(sure + (lazy ? 170 : CHECK));
+                        if (good > 3) {
+                            doubts = 0;
+                            empty = false;
+                        } else if (before >= room) {
+                            doubts++;
+                            s.doubts++;
+                        }
+                        if (doubts <= 80) allow(sure + CHECK);
                     }
                     late = t < Math.max(50, normal * 2) && t >= FAST ? 0 : late + 1;
                     synchronized (Phone.this) {
@@ -570,7 +582,11 @@ final class Phone extends Bt {
                         if (late > 1) s.ease(35);
                         if (doubts > 20) s.ease(24);
                     }
-                    pause(() -> closed, free ? 5000 : t < FAST ? 50 : sent < room ? 200 : 1);
+                    int proven = sure;
+                    burst = !free && (doubts > 80 || sent - proven > 30);
+                    if (free) pause(() -> closed, 5000);
+                    else if (burst) pause(() -> closed, 3); // Android needs a moment to pass on the next packet
+                    else pause(() -> closed || sent - proven > 30, 1000);
                 }
             });
         }

@@ -165,7 +165,7 @@ public final class Session extends Service {
             log();
             if (bt != null && bt.deaf && own != null && !joining) {
                 boolean there = own.state(solo) == BluetoothProfile.STATE_CONNECTED;
-                if (there == failed) Log.add("Android's speaker is " + (there ? "back" : "gone"));
+                if (there == failed) Log.add("Android's speaker: " + there);
                 failed = !there;
             }
         }
@@ -349,7 +349,7 @@ public final class Session extends Service {
             return;
         }
         Boolean awake = Phone.awake(radio, true);
-        Log.add("Several speakers: " + speakers.split("\n").length + " paired, radio stays awake: " + awake);
+        Log.add("Several speakers: " + speakers.split("\n").length + " paired, awake: " + awake);
         if (awake == null) {
             unable();
         } else if (!awake) {
@@ -560,7 +560,7 @@ public final class Session extends Service {
                     asking = ON;
                     changed();
                 } else {
-                    Log.add("Not all speakers start");
+                    Log.add("Not all start");
                     calm();
                 }
             });
@@ -576,7 +576,7 @@ public final class Session extends Service {
 
     /** Android's Bluetooth is coming on. */
     private void mixed() {
-        Log.add("Android's own Bluetooth joins in");
+        Log.add("Android joins in");
         boolean any = false, music = resume || hearing();
         for (Bt.Sink s : bt.sinks) any |= s.state == Bt.State.READY && s.streaming;
         String one = solo;
@@ -607,7 +607,7 @@ public final class Session extends Service {
             if (bt == null) keeper.close();
             joining = false;
             failed = !ok;
-            Log.add("Android's speaker is connected: " + ok);
+            Log.add("Android's speaker: " + ok);
             changed();
             // Music apps may pause when Bluetooth goes off or comes on.
             main.postDelayed(() -> {
@@ -671,7 +671,7 @@ public final class Session extends Service {
     /** Leaves the phone's Bluetooth to Android again. */
     void normal() {
         if (!(bt instanceof Phone)) return;
-        Log.add("Back to Android's own Bluetooth");
+        Log.add("Back to Android");
         cancel();
         leaving++;
         ((Phone) bt).left = () -> main.post(() -> {

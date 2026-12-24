@@ -91,11 +91,11 @@ class Bt {
     /** Notes how each speaker is doing. */
     synchronized void status() {
         for (Sink s : sinks) {
-            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, streaming %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, held up %.0f ms (%d times over 100), answers in %.0f ms (%d of %d over 200), quality %d, up to %d bytes, delay %.0f, remote %b",
-                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.held, s.stuck, s.answered, s.late, s.told, s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
+            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, held up %.0f ms (%d times), answers in %.0f ms (%d, %d doubts), quality %d, up to %d bytes, delay %.0f, remote %b",
+                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.held, s.stuck, s.answered, s.usual, s.doubts, s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
             s.peak = 0;
             s.held = s.answered = 0;
-            s.stuck = s.late = s.told = 0;
+            s.stuck = 0;
         }
     }
 
@@ -1065,7 +1065,8 @@ class Bt {
         /** The loudest sample since the last look. */
         private volatile int peak;
         private volatile double askedAt;
-        private int most, pool, filled, frames, length, sequence, time, even;
+        int sequence;
+        private int most, pool, filled, frames, length, time, even;
         private final Sbc sbc = new Sbc();
         private final float[] block = new float[Sbc.FRAME * 2];
         private final byte[] out = new byte[1100];
@@ -1077,7 +1078,8 @@ class Bt {
         private volatile double answered;
         /** How often either took long, and how many answers there were. */
         volatile int stuck;
-        private int late, told;
+        /** How long answers take in the middle, and how many of them came while the music had to wait for them. */
+        int usual, doubts;
 
         Sink(byte[] address, String name) {
             this.address = address;
@@ -1199,13 +1201,13 @@ class Bt {
                 length = 13;
                 return;
             }
-            int most = Math.min(1017, c.mtu);
+            int fits = Math.min(1017, c.mtu);
             // With small packets there would be more of them than Phone can keep an eye on.
-            while (deaf && frames == 0 && pool > least && length + 8 * Sbc.length(pool) > most) pool--;
+            while (deaf && frames == 0 && pool > least && length + 8 * Sbc.length(pool) > fits) pool--;
             if (frames == 0) even = pool; // One quality for a whole packet
             length += sbc.encode(block, even, out, length);
             // 1017 bytes fill the largest radio packet.
-            if (++frames < 15 && length + Sbc.length(even) <= most) return;
+            if (++frames < 15 && length + Sbc.length(even) <= fits) return;
             byte[] head = join(0x80, 0x60, sequence >> 8, sequence, time >> 24, time >> 16, time >> 8, time, 0, 0, 0, 1, frames);
             sequence++;
             time += frames * Sbc.FRAME;
@@ -1232,8 +1234,6 @@ class Bt {
         /** Notes how long an answer took. */
         final void told(double ms) {
             answered = Math.max(answered, ms);
-            told++;
-            if (ms > 200) late++;
         }
 
         /** Sends a little less from now on. */

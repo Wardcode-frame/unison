@@ -374,6 +374,7 @@ public final class Tests {
             check(a.faults.isEmpty(), a.faults.toString());
         }
 
+        first.sequence = second.sequence = 495; // The quality goes up at 500, if it can
         Player loud = new Player(first), quiet = new Player(second);
         loud.volume(100);
         quiet.volume(50);
