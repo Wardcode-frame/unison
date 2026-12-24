@@ -63,9 +63,13 @@ public final class Session extends Service {
     boolean joining, failed;
     /** That speaker, and the same while Bluetooth is not on yet. */
     private String solo, next;
-    Own own;
+    volatile Own own;
+    /** Why it did not start, for the user, or null. */
+    String hint;
     /** The paired speakers, noted before Bluetooth goes off and they can no longer be listed. */
     private String speakers;
+    /** Whether it is not certain that only Android can play to {@link #solo}. */
+    private boolean guess;
     /** Whether to press play once a speaker is there, because the music app was playing. */
     private boolean resume;
     /** Whether Android keeps the radio awake for Unison, and no {@link Phone} is there yet to end that. */
@@ -350,9 +354,7 @@ public final class Session extends Service {
             changed();
         } else {
             held = true;
-            List<String> known = new ArrayList<>();
-            for (String line : speakers.split("\n")) if (kept("plain").contains(line.split(" ")[0])) known.add(line.split(" ")[0]);
-            greet(known);
+            greet();
         }
     }
 
@@ -362,27 +364,62 @@ public final class Session extends Service {
     }
 
     /**
-     * Looks for a speaker that only Android can play to, while its Bluetooth is still on. Being connected last also
-     * makes it the one that Android comes back to by itself, which leaves the others alone.
+     * Finds out who is there, and which of them only Android can play to, while its Bluetooth is still on. Calling a
+     * speaker that is switched off takes the radio five seconds, which would be missing once the others play.
      */
-    private void greet(List<String> known) {
-        if (known.isEmpty() || solo != null) {
-            asking = OFF;
-            changed();
-            return;
-        }
-        String address = known.remove(0);
-        own = new Own(this, radio(this), address, 6000, ok -> {
-            if (ok) solo = address;
-            greet(known);
+    private void greet() {
+        BluetoothAdapter radio = radio(this);
+        Set<String> played = kept("played"), known = kept("plain");
+        List<String> all = new ArrayList<>();
+        for (String line : speakers.split("\n")) all.add(line.split(" ")[0]);
+        Own[] made = new Own[1];
+        own = made[0] = new Own(this, radio, all, all.size() * 6000 + 3000, true, there -> {
+            List<String> maybe = new ArrayList<>(all);
+            maybe.removeIf(address -> Boolean.FALSE.equals(there.get(address)));
+            if (maybe.size() < 2 || !radio.isEnabled()) {
+                String names = found();
+                cancel();
+                say((names.isEmpty() ? "None of your speakers" : "Only " + names) + " answered. Turn on the others, disconnect them from other phones, and try again.");
+                return;
+            }
+            Server.thread("kinds", () -> {
+                Map<String, Integer> plain = new HashMap<>();
+                for (String address : maybe) {
+                    if (own != made[0]) return;
+                    int likely = known.contains(address) ? 1 : 0;
+                    if (there.containsKey(address) && !played.contains(address) && Phone.plain(Own.device(radio, address))) likely += 2;
+                    if (likely > 0) plain.put(address, likely);
+                }
+                main.post(() -> {
+                    if (own != made[0] || !greeting) return;
+                    if (!radio.isEnabled()) {
+                        cancel();
+                        return;
+                    }
+                    if (!plain.isEmpty()) solo = Collections.max(plain.keySet(), Comparator.comparing(plain::get));
+                    guess = solo != null && plain.get(solo) < 3;
+                    // The one that Android played to last is also the one it comes back to by itself, so leave the others.
+                    for (String address : maybe) if (solo != null && !address.equals(solo)) made[0].leave(address);
+                    made[0].close();
+                    asking = OFF;
+                    changed();
+                });
+            });
         });
+    }
+
+    /** The speakers that answered so far, for the user, or nothing. */
+    String found() {
+        String names = "";
+        if (greeting && own != null) for (String line : speakers.split("\n")) if (Boolean.TRUE.equals(own.answers.get(line.split(" ")[0]))) names += (names.isEmpty() ? "" : ", ") + line.split(" ", 3)[2];
+        return names;
     }
 
     /** Forgets whatever was about to happen. */
     void cancel() {
-        greeting = mixing = offered = joining = failed = again = resume = false;
+        greeting = mixing = offered = joining = failed = again = resume = guess = false;
         asking = 0;
-        solo = next = null;
+        solo = next = hint = null;
         if (own != null) own.close();
         own = null;
         if (held) Phone.awake(radio(this), false);
@@ -391,7 +428,9 @@ public final class Session extends Service {
     }
 
     private void say(String what) {
-        android.widget.Toast.makeText(this, what, android.widget.Toast.LENGTH_LONG).show();
+        Log.add(what);
+        hint = what;
+        changed();
     }
 
     /** Bluetooth is being switched off, so play to the speakers through the phone's own radio. */
@@ -418,10 +457,12 @@ public final class Session extends Service {
             }
         }));
         for (Bt.Sink s : bt.sinks) {
-            // It just answered, so there is no need to try what cannot work.
-            if (!Bt.hex(s.address).equals(solo)) continue;
-            s.picky = true;
-            s.problem = Phone.PICKY;
+            // There is no need to try what cannot work.
+            String address = Bt.hex(s.address);
+            s.picky = address.equals(solo);
+            s.absent = own != null && Boolean.FALSE.equals(own.answers.get(address));
+            s.problem = s.picky ? Phone.PICKY : s.absent ? Phone.ABSENT : null;
+            s.trusted = played.contains(address);
         }
         bt.pressed = this::pressed;
         if (back == null) {
@@ -461,7 +502,7 @@ public final class Session extends Service {
         Bt.Sink one = null;
         for (Bt.Sink s : bt.sinks) {
             String address = Bt.hex(s.address);
-            if (s.picky) plain.add(address);
+            if (s.picky && !(guess && address.equals(solo))) plain.add(address);
             if (s.picky) played.remove(address);
             if (s.state == Bt.State.READY) plain.remove(address);
             if (s.state == Bt.State.READY) played.add(address);
@@ -471,7 +512,19 @@ public final class Session extends Service {
         if (!plain.equals(kept("plain")) || !played.equals(kept("played"))) {
             getSharedPreferences("unison", MODE_PRIVATE).edit().putStringSet("plain", plain).putStringSet("played", played).apply();
         }
-        if (one != null && !bt.deaf && !offered) mix(one);
+        if (one == null || bt.deaf || offered || busy()) return;
+        boolean any = false, other = false;
+        for (Bt.Sink s : bt.sinks) {
+            any |= s.state == Bt.State.READY;
+            other |= s.picky && s != one;
+        }
+        if (guess && (other || !any)) {
+            // Then it may have been the wrong one, so try it too.
+            guess = false;
+            bt.connect(one);
+        } else {
+            mix(one);
+        }
     }
 
     /** Whether a speaker may still turn out to be there. */
@@ -492,6 +545,7 @@ public final class Session extends Service {
         Bt b = bt;
         Server.thread("mix", () -> {
             boolean all = b.begin();
+            if (all) ((Phone) b).hold();
             main.post(() -> {
                 if (now != this || bt != b || !mixing) return;
                 if (all) {
@@ -539,7 +593,9 @@ public final class Session extends Service {
         failed = false;
         if (own != null) own.close();
         Own[] made = new Own[1];
-        own = made[0] = new Own(this, radio(this), solo, 45000, ok -> {
+        own = made[0] = new Own(this, radio(this), Collections.singleton(solo), 45000, false, there -> {
+            boolean ok = there.containsValue(true);
+            made[0].close();
             joining = false;
             failed = !ok;
             Log.add("Android's speaker is connected: " + ok);

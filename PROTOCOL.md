@@ -72,8 +72,15 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   others first, lets Bluetooth come on, and has Android connect that speaker (`Own.java`, with the hidden
   `BluetoothA2dp.connect()`). Channels that are open survive that. Android keeps what the speakers
   answer to itself from then on, so nothing can be stopped, started, connected or woken up, only played to.
-- Unison remembers such a speaker. The next time it connects it before Bluetooth goes off, which shows that it is there,
-  and makes it the one that Android itself goes back to when Bluetooth comes on, instead of one that Unison plays to.
+- So Unison first looks around with Bluetooth still on. It has Android connect every paired speaker, one after the other.
+  One that is switched off takes the radio five seconds, which would be missing once others play, so it is left out.
+  Then it asks each speaker for a channel that does not exist (PSM 0x1001). One that lists Enhanced Retransmission Mode
+  says no within milliseconds. For one with only basic mode Android says nothing at all, so 2.5 s of silence means that
+  it needs Android. If nothing else plays then, or another speaker needs Android too, Unison tries it all the same.
+- Android then lets go of the other speakers, which makes that one the speaker it goes back to when Bluetooth comes on.
+- Android forgets a PSM when the last app socket on it closes, even if its own music service uses the number again by
+  then. That service could then not connect to any speaker until Bluetooth restarts. So before Bluetooth comes on, Unison
+  listens on both PSMs, which keeps them taken, and only lets go once Bluetooth is off again.
 - Otherwise Unison lets go of the channels as soon as Bluetooth starts turning on.
 
 **A USB adapter** (`Usb.java`). Unison moves HCI packets over Android's USB host API, with no root, and does pairing,

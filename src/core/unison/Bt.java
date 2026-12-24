@@ -91,10 +91,11 @@ class Bt {
     /** Notes how each speaker is doing. */
     synchronized void status() {
         for (Sink s : sinks) {
-            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, streaming %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, held up %.0f ms, answers in %.0f ms, quality %d, up to %d bytes, delay %.0f, remote %b",
-                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.held, s.answered, s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
+            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, streaming %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, held up %.0f ms (%d times over 100), answers in %.0f ms (%d of %d over 200), quality %d, up to %d bytes, delay %.0f, remote %b",
+                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.held, s.stuck, s.answered, s.late, s.told, s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
             s.peak = 0;
             s.held = s.answered = 0;
+            s.stuck = s.late = s.told = 0;
         }
     }
 
@@ -921,6 +922,8 @@ class Bt {
         if (s.checking >= 0 && (s.checking & 0xf0) == label && (type == 1 || what == 0 || type != 0 && what == s.checking >> 8)) {
             // Even a no shows that the link is awake.
             s.answered = Math.max(s.answered, s.lag = Ws.now() - s.checked);
+            s.told++;
+            if (s.lag > 200) s.late++;
             s.checking = -1;
             s.missed = 0;
             return;
@@ -1038,6 +1041,8 @@ class Bt {
         volatile boolean picky;
         /** Whether it did not answer at all the last time. */
         volatile boolean absent;
+        /** Whether it is known to work. */
+        boolean trusted;
         /** Whether it played since it connected. */
         boolean played;
         private int asks, step, tries, flying, label, waiting = -1, end, least;
@@ -1072,6 +1077,9 @@ class Bt {
         /** The longest that the radio held up the music, and took for an answer, since the last look. */
         volatile double held;
         private volatile double answered;
+        /** How often either took long, and how many answers there were. */
+        volatile int stuck;
+        private int late, told;
 
         Sink(byte[] address, String name) {
             this.address = address;

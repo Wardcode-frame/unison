@@ -107,6 +107,10 @@ public final class Main extends Activity {
     private void ask(Session s) {
         int what = s.asking;
         s.asking = 0;
+        if (what == Session.OFF && !radio().isEnabled()) {
+            s.cancel(); // Too late
+            return;
+        }
         if (what == Session.ON) {
             bluetooth(what);
             return;
@@ -117,6 +121,18 @@ public final class Main extends Activity {
         } catch (ActivityNotFoundException | SecurityException e) {
             s.unable();
         }
+    }
+
+    /** Switches Android's own Bluetooth off and on again, see {@link Phone#hold}. */
+    private void restart() {
+        startActivityForResult(new Intent("android.bluetooth.adapter.action.REQUEST_DISABLE"), 7);
+    }
+
+    /** Reminds of that if it did not happen. */
+    private void worn(LinearLayout to) {
+        if (radio() == null || !Phone.worn(radio())) return;
+        text(to, "Restart Bluetooth before you close Unison, or other speakers may not connect to this phone later.", 14, R.color.text, true);
+        button(to, "Restart Bluetooth", false, v -> restart());
     }
 
     /** Offers to switch Android's own Bluetooth on. */
@@ -159,6 +175,10 @@ public final class Main extends Activity {
             if (result == RESULT_OK) bluetooth(4);
         } else if (code == 3) {
             if (result == RESULT_OK) several();
+        } else if (code == 7) {
+            Session.dark |= result == RESULT_OK;
+            if (result == RESULT_OK) bluetooth(4);
+            else redraw();
         } else if (code == 4) {
             if (result == RESULT_OK) Session.dark = false;
             redraw();
@@ -245,7 +265,7 @@ public final class Main extends Activity {
     /** Rebuilds only when the layout itself changes, so sliders survive being dragged. */
     private void render() {
         Session s = Session.now;
-        StringBuilder b = new StringBuilder();
+        StringBuilder b = new StringBuilder().append(radio() != null && Phone.worn(radio()));
         String address = null;
         List<Server.Peer> peers = Collections.emptyList();
         if (s == null) {
@@ -260,7 +280,7 @@ public final class Main extends Activity {
                 Bt.Sink k = l.getValue().sink;
                 if (k != null) b.append(k.state).append(k.problem);
             }
-            b.append(Usb.find(this) != null).append(s.trouble()).append(s.mixing).append(s.greeting).append(s.joining).append(s.failed)
+            b.append(Usb.find(this) != null).append(s.trouble()).append(s.mixing).append(s.greeting).append(s.found()).append(s.hint).append(s.joining).append(s.failed)
                     .append(s.own != null && s.own.refused);
             if (s.bt != null) {
                 b.append(s.bt.ready).append(s.bt.scanning).append(s.bt.deaf);
@@ -293,6 +313,7 @@ public final class Main extends Activity {
         if (Session.dark) {
             button(page, "Turn Bluetooth back on", true, v -> bluetooth(4));
         }
+        worn(page);
 
         if (Build.VERSION.SDK_INT >= 29) {
             LinearLayout c = card();
@@ -429,8 +450,10 @@ public final class Main extends Activity {
 
         logs();
         button(page, "Stop sharing", false, v -> {
+            boolean deaf = s.bt != null && s.bt.deaf;
             s.quit();
-            if (Session.dark && !radio().isEnabled()) bluetooth(4);
+            if (deaf) restart();
+            else if (Session.dark && !radio().isEnabled()) bluetooth(4);
         });
     }
 
@@ -441,7 +464,7 @@ public final class Main extends Activity {
             if (radio() == null) return;
             LinearLayout c = card();
             text(c, "Several Bluetooth speakers", 20, R.color.text, true);
-            String solo = !s.joining && !s.failed ? null
+            String solo = !s.joining && !s.failed ? s.hint
                     : s.own != null && s.own.refused ? "This phone does not let Unison connect the last speaker. Do it in the Bluetooth settings below."
                     : s.joining ? "Connecting the last speaker…"
                     : "The last speaker did not answer. Turn it on, and disconnect it from other phones.";
@@ -450,15 +473,18 @@ public final class Main extends Activity {
             if (s.bt == null) {
                 text(c, "Play to all speakers paired with this phone. Android's own Bluetooth goes off meanwhile, so watches, "
                         + "earbuds and calls disconnect from it.", 14, R.color.dim, false);
-                if (s.greeting) text(c, "Getting ready…", 14, R.color.text, true);
+                if (s.greeting) text(c, s.found().isEmpty() ? "Looking for your speakers…" : "Looking for your speakers… Found " + s.found() + ".", 14, R.color.text, true);
                 else if (!s.joining) button(c, "Use my paired speakers", true, v -> several());
+                worn(c);
             } else {
                 text(c, s.trouble() != null ? s.trouble() : s.bt.deaf ? "Android's own Bluetooth plays to one of the speakers, and Unison to the others."
                         : s.bt.ready ? "Android's own Bluetooth is off while Unison uses it." : "Getting ready…",
                         14, R.color.dim, false);
                 button(c, "Back to normal Bluetooth", false, v -> {
+                    boolean deaf = s.bt.deaf;
                     s.normal();
-                    if (radio().isEnabled()) redraw();
+                    if (deaf) restart();
+                    else if (radio().isEnabled()) redraw();
                     else bluetooth(4);
                 });
             }
