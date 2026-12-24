@@ -23,6 +23,9 @@ Open Unison, tap **Share music**, then play your music.
 meanwhile, so watches, earbuds and calls disconnect from it. Unison offers to turn it back on when you stop; if you
 stop from the notification, open Unison or the Bluetooth settings to do so.
 
+Some speakers, such as the JBL Clip 3, only work with Android's own Bluetooth. Unison notices, asks to turn Bluetooth back
+on, and lets one of them join the others by itself. The first time takes longest, because it has to find out.
+
 **The phone's speaker, a USB-C or wired output and one Bluetooth speaker** also mix freely, with Bluetooth left on.
 
 **With more devices, up to 5:** connect each extra Bluetooth speaker to its own phone, tablet or laptop on the same
@@ -39,7 +42,7 @@ Android it lets the screen turn off.
   **Share music**, put the speaker in pairing mode and tap its name. Skip no-name "CSR" sticks: many are faulty copies.
 - **First time only:** Android may send you to turn on *Bluetooth scanning*. An adapter needs a 44 KB driver file, which
   Unison downloads.
-- Playing to several Bluetooth speakers is so far tested only with simulated speakers on Android 17.
+- Playing to several Bluetooth speakers at once is so far tested only with simulated speakers on Android 17.
 - **LE Audio devices** can do this without Unison: turn on *Audio sharing* in the Bluetooth settings.
 - **Music apps:** works with YouTube Music, YouTube and any player that allows audio capture. Spotify and
   Chrome block it, and Unison tells you when that happens.
