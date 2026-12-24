@@ -34,6 +34,7 @@ public final class Main extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        Logs.keep(this);
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(20), dp(12), dp(20), dp(24));
@@ -112,6 +113,7 @@ public final class Main extends Activity {
                 return;
             }
             Boolean awake = Phone.awake(radio, true);
+            Log.add("Several speakers: " + speakers.split("\n").length + " paired, radio stays awake: " + awake);
             try {
                 if (awake == null) throw new ActivityNotFoundException();
                 if (!awake) toast("Turn on Bluetooth scanning, then come back and try again.");
@@ -159,6 +161,7 @@ public final class Main extends Activity {
     }
 
     @Override protected void onActivityResult(int code, int result, Intent data) {
+        Log.add("Answer to question " + code + ": " + (result == RESULT_OK ? "yes" : "no"));
         if (code == 2) {
             if (result == RESULT_OK && Session.now != null) Session.now.several(speakers, resume);
             else Phone.awake(radio(), false);
@@ -310,6 +313,11 @@ public final class Main extends Activity {
                     14, R.color.dim, false);
         }
         for (NsdServiceInfo h : hosts.values()) button(c, h.getServiceName(), false, v -> resolve(h));
+        logs();
+    }
+
+    private void logs() {
+        button(page, "Logs", false, v -> startActivity(new Intent(this, Logs.class)));
     }
 
     private void sharing(Session s, String address, List<Server.Peer> peers) {
@@ -420,6 +428,7 @@ public final class Main extends Activity {
             }
         }
 
+        logs();
         button(page, "Stop sharing", false, v -> {
             s.quit();
             if (Session.dark) bluetooth(4);
@@ -471,6 +480,7 @@ public final class Main extends Activity {
         text(c, "Volume", 18, R.color.text, true);
         slider(c, "this device", () -> s.volume, s::volume);
         button(c, "Bluetooth settings", false, v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
+        logs();
         button(page, "Stop", false, v -> s.quit());
     }
 
@@ -484,22 +494,22 @@ public final class Main extends Activity {
         void set(int v);
     }
 
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
+    static int dp(int v) {
+        return Math.round(v * android.content.res.Resources.getSystem().getDisplayMetrics().density);
     }
 
-    private TextView text(ViewGroup parent, String s, int size, int color, boolean bold) {
-        TextView t = new TextView(this);
+    static TextView text(ViewGroup parent, String s, int size, int color, boolean bold) {
+        TextView t = new TextView(parent.getContext());
         t.setText(s);
         t.setTextSize(size);
-        t.setTextColor(getColor(color));
+        t.setTextColor(parent.getContext().getColor(color));
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setPadding(0, dp(3), 0, dp(3));
         parent.addView(t);
         return t;
     }
 
-    private GradientDrawable shape(int color, int radius) {
+    private static GradientDrawable shape(int color, int radius) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(dp(radius));
@@ -524,13 +534,14 @@ public final class Main extends Activity {
         return r;
     }
 
-    private Button press(ViewGroup parent, String label, boolean filled, View.OnClickListener l) {
-        int ink = getColor(R.color.ink);
-        Button b = new Button(this);
+    private static Button press(ViewGroup parent, String label, boolean filled, View.OnClickListener l) {
+        Context c = parent.getContext();
+        int ink = c.getColor(R.color.ink);
+        Button b = new Button(c);
         b.setText(label);
         b.setAllCaps(false);
         b.setStateListAnimator(null);
-        b.setTextColor(filled ? getColor(R.color.card) : ink);
+        b.setTextColor(filled ? c.getColor(R.color.card) : ink);
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33888888),
                 shape(filled ? ink : ink & 0xffffff | 0x1f000000, 24), null));
         b.setOnClickListener(l);
@@ -538,7 +549,7 @@ public final class Main extends Activity {
         return b;
     }
 
-    private void button(LinearLayout parent, String label, boolean filled, View.OnClickListener l) {
+    static void button(LinearLayout parent, String label, boolean filled, View.OnClickListener l) {
         Button b = press(parent, label, filled, l);
         b.setTextSize(16);
         boolean across = parent.getOrientation() == LinearLayout.HORIZONTAL;

@@ -1,5 +1,6 @@
 -keep public class unison.Main { <init>(); }
 -keep public class unison.Session { <init>(); }
+-keep public class unison.Logs { <init>(); }
 -allowaccessmodification
 -repackageclasses ''
 -overloadaggressively

@@ -339,4 +339,12 @@ final class Server implements Closeable {
         t.start();
         return t;
     }
+
+    static void join(Thread t, long ms) {
+        try {
+            t.join(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
 }
