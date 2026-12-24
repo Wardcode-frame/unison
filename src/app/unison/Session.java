@@ -612,7 +612,7 @@ public final class Session extends Service {
             // Music apps may pause when Bluetooth goes off or comes on.
             main.postDelayed(() -> {
                 if (own != keeper) return;
-                if (resume && !hearing() && (ok || plays())) play();
+                if (resume && !hearing() && plays()) play();
                 resume = false;
             }, 3000);
         });
@@ -639,10 +639,10 @@ public final class Session extends Service {
         }, 1500);
     }
 
-    /** Whether Unison itself plays to a speaker. */
+    /** Whether a Bluetooth speaker is there, Android's or our own, so that music would not come out of the phone. */
     private boolean plays() {
         boolean any = false;
-        for (Local l : locals.values()) any |= l.sink != null && l.on && l.ready();
+        for (Local l : locals.values()) any |= l.sink == null ? rank(l.device.getType()) == 5 : l.on && l.ready();
         return any;
     }
 
@@ -650,7 +650,7 @@ public final class Session extends Service {
     private void replay() {
         Bt b = bt;
         main.postDelayed(() -> {
-            if (now == this && bt == b && !hearing()) play();
+            if (now == this && bt == b && !hearing() && plays()) play();
         }, 3500);
     }
 

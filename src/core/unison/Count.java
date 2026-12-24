@@ -8,6 +8,8 @@ package unison;
 public final class Count {
     /** So many packets may be unaccounted for. */
     public static final int MOST = 80;
+    /** So many may wait when it begins. More would have shown before, and it takes a moment to learn. */
+    private static final int BEGIN = 40;
     /** Up to which packet all are gone. */
     public int sure;
     /** How many answers in a row came while the music had to wait for them. */
@@ -18,6 +20,12 @@ public final class Count {
     public boolean busy;
     private double sum, recent;
     private int measured, asked;
+
+    /** Begins after so many packets, and gives back how many are allowed for now. */
+    public int begin(int sent) {
+        sure = sent - BEGIN;
+        return sure + MOST;
+    }
 
     /** Takes an answer from a time when nothing waits. */
     public void measure(double took) {
@@ -39,7 +47,7 @@ public final class Count {
      */
     public int answer(double took, int before, int room) {
         // Doubts for so long may just mean that it became slower. Stop until nothing can wait any more, and see.
-        boolean rests = doubts > 30;
+        boolean rests = doubts > 50;
         if (rests && sure < before) {
             sum = measured = 0;
         } else if (rests || usual == 0) {
@@ -49,7 +57,7 @@ public final class Count {
         // The first one after a break may have been lucky.
         if (busy && usual > 0) recent += (Math.min(took, usual + 40) - recent) / Math.min(++asked, 10);
         else asked = 0;
-        if (asked > 3 && recent < usual + Math.max(6, Math.min(10, 20 - usual))) {
+        if (asked > 3 && recent < usual + Math.max(7, Math.min(10, 20 - usual))) {
             sure = before;
             doubts = 0;
             usual += (recent - usual) * (recent < usual ? .25 : .05);
@@ -57,11 +65,11 @@ public final class Count {
             sure = Math.min(before, sure + 1);
             if (before >= room) doubts++;
         }
-        return doubts > 30 ? room : sure + MOST;
+        return doubts > 50 ? room : sure + MOST;
     }
 
     /** Looks how many are sent by now. */
     public void sent(int all) {
-        busy = doubts > 30 || all - sure > 20;
+        busy = doubts > 50 || all - sure > 20;
     }
 }

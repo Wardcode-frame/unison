@@ -508,7 +508,7 @@ final class Phone extends Bt {
             }
             // One with only the plain mode never answers this. A single miss may just be a bad moment.
             Count count = new Count();
-            for (int i = 0, n = 0; !closed && i < 7 && n < 4 && (n > 0 || i < 2); i++) {
+            for (int i = 0, n = 0; !closed && n < 8 && i - n < (n > 0 ? 4 : 2); i++) {
                 double t = ping(device, 2500);
                 note(s, "refuses after " + Math.round(t));
                 if (t < FAST) continue;
@@ -525,7 +525,8 @@ final class Phone extends Bt {
                         continue;
                     }
                     // Nothing holds up a channel now except that it is full, and it stays so.
-                    if (stuck > 0 && Ws.now() - stuck > 3000) {
+                    double since = stuck; // The other thread changes it
+                    if (since > 0 && Ws.now() - since > 3000) {
                         note(s, "stuck");
                         close();
                         break;
@@ -536,8 +537,8 @@ final class Phone extends Bt {
                     boolean free = count.usual == 0 && missed > 2;
                     if (free || !begun) {
                         begun = !free;
-                        count.sure = before - Count.MOST; // What it got until now may still wait
-                        allow(free ? FREE : before);
+                        int most = count.begin(before);
+                        allow(free ? FREE : most);
                     }
                     // A single one may just get lost, so ask again soon.
                     double t = ping(device, late > 0 ? 2000 : 700);
@@ -660,8 +661,9 @@ final class Phone extends Bt {
                         if (deaf && room == Integer.MAX_VALUE) room = sent;
                     }
                     if (queue == s.queue) pause(() -> closed || !deaf || sent < room, Long.MAX_VALUE / 2);
-                    else if (deaf && sent >= room) continue; // Nobody hears the answer, and the music comes first
                     synchronized (Phone.this) {
+                        // Nobody hears the answer to a signal then, and the music comes first.
+                        if (queue != s.queue && deaf && sent >= room) continue;
                         sent++; // All that leaves for this speaker counts
                     }
                     if (queue == s.queue) stuck = Ws.now();
