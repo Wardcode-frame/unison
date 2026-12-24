@@ -480,6 +480,7 @@ public final class Main extends Activity {
                 text(c, s.trouble() != null ? s.trouble() : s.bt.deaf ? "Android's own Bluetooth plays to one of the speakers, and Unison to the others."
                         : s.bt.ready ? "Android's own Bluetooth is off while Unison uses it." : "Getting ready…",
                         14, R.color.dim, false);
+                if (s.bt.deaf) button(c, "Connect all speakers again", false, v -> several());
                 button(c, "Back to normal Bluetooth", false, v -> {
                     boolean deaf = s.bt.deaf;
                     s.normal();

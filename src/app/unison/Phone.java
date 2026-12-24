@@ -28,6 +28,13 @@ final class Phone extends Bt {
     private static boolean worn;
     private static Phone current;
     private static BroadcastReceiver off;
+    /**
+     * How many packets, 21 ms each, may be on their way without proof that they left the phone. More than 200 waiting
+     * would silence the speaker for good. See {@link Link#watch}.
+     */
+    private static final int CHECK = 80;
+    /** No speaker refuses a channel within so many milliseconds, so that was Android itself. */
+    private static final int FAST = 2;
     /** What to do once the radio is free again. */
     volatile Runnable left;
     private final BluetoothAdapter radio;
@@ -96,16 +103,15 @@ final class Phone extends Bt {
      * @return whether it will, or null if this phone cannot do any of this
      */
     static Boolean awake(BluetoothAdapter radio, boolean on) {
-        Method m = hidden(BluetoothAdapter.class, on ? "enableBLE" : "disableBLE");
-        return m == null || hidden(BluetoothDevice.class, "createL2capSocket") == null ? null : (Boolean) call(m, radio);
+        Method m = hidden(BluetoothAdapter.class, on ? "enableBLE" : "disableBLE", 0);
+        return m == null || hidden(BluetoothDevice.class, "createL2capSocket", 1) == null ? null : (Boolean) call(m, radio);
     }
 
-    /** Finds a method that Android has but does not list for apps, or null. */
-    static Method hidden(Class<?> c, String name) {
+    /** Finds a method that Android has but does not list for apps, by its name and how much it takes, or null. */
+    static Method hidden(Class<?> c, String name, int count) {
         try {
             for (Method m : Property.of(Class.class, Method[].class, "DeclaredMethods").get(c)) {
-                // Three take nothing, the others a channel's number or a speaker.
-                if (m.getName().equals(name) && m.getParameterCount() == (name.endsWith("BLE") || name.equals("getLeState") ? 0 : 1)) return m;
+                if (m.getName().equals(name) && m.getParameterCount() == count) return m;
             }
         } catch (RuntimeException e) {
             // Not on this phone.
@@ -118,31 +124,35 @@ final class Phone extends Bt {
      * no speaker has: one that knows the other mode says so at once, and for one that does not, Android stays silent.
      */
     static boolean plain(BluetoothDevice d) {
-        BluetoothSocket b = (BluetoothSocket) call(hidden(BluetoothDevice.class, "createL2capSocket"), d, 0x1001);
-        if (b == null) return false;
+        double took = ping(d, 2500);
+        // Without a link Android has to make one first, and does not stay silent then.
+        if (took > 300) took = ping(d, 2500);
+        Log.add(d.getName() + " refuses after " + Math.round(took));
+        return took < 0;
+    }
+
+    private static BluetoothSocket socket(BluetoothDevice d, int psm) {
+        return (BluetoothSocket) call(hidden(BluetoothDevice.class, "createL2capSocket", 1), d, psm);
+    }
+
+    /** How long a speaker takes to refuse a channel that no speaker has, or -1 if nothing comes back in time. */
+    private static double ping(BluetoothDevice d, int limit) {
+        BluetoothSocket b = socket(d, 0x1001);
+        if (b == null) return 0;
         double start = Ws.now();
-        Thread t = Server.thread("kind", () -> {
-            String how = "open";
+        double[] took = {-1};
+        Thread t = Server.thread("ping", () -> {
             try {
                 b.connect();
             } catch (IOException | RuntimeException e) {
-                how = String.valueOf(e.getMessage());
+                // That is the answer.
             }
-            Log.add(d.getName() + ": unknown channel after " + Math.round(Ws.now() - start) + " ms: " + how);
+            took[0] = Ws.now() - start;
         });
-        try {
-            t.join(2500);
-        } catch (InterruptedException e) {
-            // Then it is unknown.
-        }
-        boolean silent = t.isAlive();
-        Log.add(d.getName() + " needs Android: " + silent);
-        try {
-            b.close();
-        } catch (IOException e) {
-            // Closed already.
-        }
-        return silent;
+        Server.join(t, limit);
+        double answer = t.isAlive() ? -1 : took[0];
+        Server.quiet(b);
+        return answer;
     }
 
     static Object call(Method m, Object on, Object... args) {
@@ -160,13 +170,14 @@ final class Phone extends Bt {
      * any speaker until Bluetooth restarts. So this has to last until Bluetooth is off again.
      */
     void hold() {
+        follow();
         List<BluetoothServerSocket> made = new ArrayList<>();
-        Method listen = hidden(BluetoothAdapter.class, "listenUsingInsecureL2capOn");
+        Method listen = hidden(BluetoothAdapter.class, "listenUsingInsecureL2capOn", 1);
         for (int psm : new int[] {AVDTP, AVCTP}) {
             BluetoothServerSocket b = listen == null ? null : (BluetoothServerSocket) call(listen, radio, psm);
             if (b != null) made.add(b);
         }
-        Log.add("Keeps " + made.size() + " channels taken");
+        Log.add("Keeps channels: " + made.size());
         watch(context, radio);
         synchronized (held) {
             if (current == this) {
@@ -176,6 +187,15 @@ final class Phone extends Bt {
             }
         }
         shut(made);
+    }
+
+    /** Keeps an eye on all speakers while {@link #deaf}. */
+    void follow() {
+        List<Link> all;
+        synchronized (this) {
+            all = new ArrayList<>(links.values());
+        }
+        for (Link l : all) l.watch();
     }
 
     /** Notices when Bluetooth goes off, for as long as the app runs. Static, so that it does not keep a session alive. */
@@ -203,13 +223,7 @@ final class Phone extends Bt {
     }
 
     private static void shut(List<BluetoothServerSocket> all) {
-        for (BluetoothServerSocket b : all) {
-            try {
-                b.close();
-            } catch (IOException e) {
-                // Closed already.
-            }
-        }
+        for (BluetoothServerSocket b : all) Server.quiet(b);
     }
 
     /** Whether Android's Bluetooth should restart before this app ends, see {@link #hold}. */
@@ -221,7 +235,7 @@ final class Phone extends Bt {
     }
 
     @Override void prepare() throws IOException {
-        Method state = hidden(BluetoothAdapter.class, "getLeState");
+        Method state = hidden(BluetoothAdapter.class, "getLeState", 0);
         for (int i = 0; !gone && !Objects.equals(state == null ? null : call(state, radio), AWAKE); i++) {
             if (i == 60) throw new IOException("Android did not free its Bluetooth. Turn Bluetooth on and try again.");
             pause(() -> false, 250);
@@ -370,6 +384,9 @@ final class Phone extends Bt {
         final ArrayDeque<byte[]> answers = new ArrayDeque<>(), signals = new ArrayDeque<>();
         private final List<BluetoothSocket> sockets = new ArrayList<>();
         volatile boolean closed;
+        /** How many music packets went out, and up to which number they may. */
+        private volatile int sent, room = Integer.MAX_VALUE;
+        private boolean watched;
         /** Where the speaker answered. */
         private BluetoothSocket heard;
 
@@ -389,7 +406,7 @@ final class Phone extends Bt {
             Set<BluetoothSocket> waiting = new HashSet<>();
             int[] opened = {0};
             for (int i = 0; i < n; i++) {
-                BluetoothSocket b = (BluetoothSocket) call(hidden(BluetoothDevice.class, "createL2capSocket"), device, psm);
+                BluetoothSocket b = socket(device, psm);
                 if (b == null) continue;
                 synchronized (Phone.this) {
                     if (closed) return false;
@@ -420,7 +437,7 @@ final class Phone extends Bt {
                         else if (keep) keep = control(b);
                         Phone.this.notifyAll();
                     }
-                    if (!keep) shut(b);
+                    if (!keep) Server.quiet(b);
                 });
             }
             pause(() -> closed || waiting.isEmpty() || opened[0] > 0, limit);
@@ -433,7 +450,7 @@ final class Phone extends Bt {
             for (BluetoothSocket b : all) {
                 if (!closed) note(s, "channel " + psm + " never answered");
                 silent = true;
-                shut(b);
+                Server.quiet(b);
             }
             synchronized (Phone.this) {
                 return !closed && opened[0] > 0;
@@ -457,7 +474,7 @@ final class Phone extends Bt {
                     if (s.control == c) s.control = null; // The music plays on
                     Phone.this.notifyAll();
                 }
-                shut(b);
+                Server.quiet(b);
             });
             return true;
         }
@@ -480,6 +497,91 @@ final class Phone extends Bt {
             note(s, "link down: " + (known ? down : "unknown"));
         }
 
+        /**
+         * Finds out whether the speaker keeps up while {@link #deaf}. Android tells its own music service then that a
+         * channel is full or free again, so an app that ever fills one (200 packets) could never send on it again.
+         */
+        void watch() {
+            synchronized (Phone.this) {
+                if (watched) return;
+                watched = true;
+            }
+            // One with only the plain mode never answers this. A single miss may just be a bad moment.
+            List<Double> usual = new ArrayList<>();
+            for (int i = 0; !closed && i < 7 && usual.size() < 5 && (!usual.isEmpty() || i < 2); i++) {
+                double t = ping(device, 2500);
+                note(s, "refuses after " + Math.round(t));
+                if (t >= FAST) usual.add(t);
+            }
+            Server.thread("ping", () -> {
+                double answered = 0, normal = 0;
+                int late = 0, good = 0, doubts = 0, missed = 0, sure = 0;
+                while (!closed) {
+                    if (!deaf) {
+                        pause(() -> closed || deaf, 1000);
+                        continue;
+                    }
+                    int before = sent;
+                    if (answered == 0) answered = Ws.now();
+                    // One that did not answer three times more cannot be watched, so it plays without a limit.
+                    boolean free = normal == 0 && usual.isEmpty() && missed > 2;
+                    if (free || room == Integer.MAX_VALUE) {
+                        sure = before - CHECK; // What it got until now may still wait
+                        allow(free ? Integer.MAX_VALUE : before);
+                    }
+                    // A single one may just get lost, so ask again soon.
+                    double t = ping(device, late > 0 ? 2000 : 700);
+                    if (t < FAST) {
+                        missed++;
+                        good = 0;
+                        // A link that is gone ends by itself after 20 seconds. One that stays without a word is no use.
+                        if (!free && Ws.now() - answered > 30000) {
+                            note(s, "silent");
+                            close();
+                        }
+                    } else {
+                        answered = Ws.now();
+                        // Doubts for so long that it may just have become slower. Once nothing can wait any more, see.
+                        boolean rests = doubts > 200;
+                        if (rests ? sure >= before : normal == 0) usual.add(t);
+                        if (usual.size() > 4) {
+                            Collections.sort(usual);
+                            t = usual.get(2);
+                            // Much slower than that is no habit, but a bad connection.
+                            if (normal == 0 || t < normal + 40) normal = t;
+                            note(s, "usual: " + Math.round(normal));
+                            usual.clear();
+                            doubts = 0;
+                        }
+                        normal = Math.min(normal, normal * .95 + t * .05);
+                        boolean lazy = normal > 60;
+                        // While music waits, the radio is full of it, so an answer takes at least as much longer as one
+                        // packet does, and that is more than the 21 ms between two, or none would wait.
+                        good = normal > 0 && t < (lazy ? normal * 2 : normal + 19) ? good + 1 : 0;
+                        // The question overtakes music that waits, but for each that is answered, at least one goes out.
+                        sure = good > 3 ? before : Math.min(before, sure + 1);
+                        if (good > 3) doubts = 0;
+                        else if (before >= room) doubts++;
+                        if (doubts <= 200) allow(sure + (lazy ? 170 : CHECK));
+                    }
+                    late = t < Math.max(50, normal * 2) && t >= FAST ? 0 : late + 1;
+                    synchronized (Phone.this) {
+                        s.told(t < FAST ? 2000 : t);
+                        if (late > 1) s.ease(35);
+                        if (doubts > 20) s.ease(24);
+                    }
+                    pause(() -> closed, free ? 5000 : t < FAST ? 50 : sent < room ? 200 : 1);
+                }
+            });
+        }
+
+        private void allow(int packets) {
+            synchronized (Phone.this) {
+                room = packets;
+                Phone.this.notifyAll();
+            }
+        }
+
         /** Keeps little under way, so that a bad moment makes a short gap instead of a lasting delay. */
         private void narrow(BluetoothSocket b) {
             try {
@@ -494,7 +596,7 @@ final class Phone extends Bt {
         }
 
         void start() throws IOException {
-            while (open.size() > 2) shut(open.remove(2));
+            while (open.size() > 2) Server.quiet(open.remove(2));
             together = open.size() == 2;
             for (BluetoothSocket b : open) listen(b);
             // The speaker takes the first to arrive for signals. Ask what it can do to learn which that was.
@@ -558,6 +660,10 @@ final class Phone extends Bt {
                     }
                     if (p == null) break;
                     double start = Ws.now();
+                    if (queue == s.queue) pause(() -> closed || !deaf || sent < room, Long.MAX_VALUE / 2);
+                    synchronized (Phone.this) {
+                        sent++; // All that leaves for this speaker counts
+                    }
                     (remote != null ? remote : open.get(p[0])).getOutputStream().write(p, 1, p.length - 1);
                     double took = Ws.now() - start;
                     if (queue != s.queue) continue;
@@ -570,7 +676,7 @@ final class Phone extends Bt {
                 note(s, (remote == null ? "" : "remote ") + "channel broke: " + e.getMessage());
             }
             if (remote == null) close();
-            else shut(remote); // Its reader notices
+            else Server.quiet(remote); // Its reader notices
         }
 
         void close() {
@@ -580,18 +686,10 @@ final class Phone extends Bt {
                 // Next time, begin with what worked.
                 if (together && s.played) plain.add(s);
                 else plain.remove(s);
-                for (BluetoothSocket b : sockets) shut(b);
+                for (BluetoothSocket b : sockets) Server.quiet(b);
                 links.remove(s, this);
                 if (s.handle >= 0) lost(s, 0);
                 Phone.this.notifyAll();
-            }
-        }
-
-        private void shut(BluetoothSocket b) {
-            try {
-                b.close();
-            } catch (IOException e) {
-                // Closed already.
             }
         }
     }

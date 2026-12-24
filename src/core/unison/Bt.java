@@ -921,9 +921,7 @@ class Bt {
         }
         if (s.checking >= 0 && (s.checking & 0xf0) == label && (type == 1 || what == 0 || type != 0 && what == s.checking >> 8)) {
             // Even a no shows that the link is awake.
-            s.answered = Math.max(s.answered, s.lag = Ws.now() - s.checked);
-            s.told++;
-            if (s.lag > 200) s.late++;
+            s.told(s.lag = Ws.now() - s.checked);
             s.checking = -1;
             s.missed = 0;
             return;
@@ -1201,10 +1199,13 @@ class Bt {
                 length = 13;
                 return;
             }
+            int most = Math.min(1017, c.mtu);
+            // With small packets there would be more of them than Phone can keep an eye on.
+            while (deaf && frames == 0 && pool > least && length + 8 * Sbc.length(pool) > most) pool--;
             if (frames == 0) even = pool; // One quality for a whole packet
             length += sbc.encode(block, even, out, length);
             // 1017 bytes fill the largest radio packet.
-            if (++frames < 15 && length + Sbc.length(even) <= Math.min(1017, c.mtu)) return;
+            if (++frames < 15 && length + Sbc.length(even) <= most) return;
             byte[] head = join(0x80, 0x60, sequence >> 8, sequence, time >> 24, time >> 16, time >> 8, time, 0, 0, 0, 1, frames);
             sequence++;
             time += frames * Sbc.FRAME;
@@ -1215,20 +1216,31 @@ class Bt {
                 } else if (queue.size() > 12) {
                     // The radio cannot keep up: skip this one, and send a little less from now on.
                     dropped++;
-                    if (Ws.now() - eased > 250) {
-                        eased = Ws.now();
-                        pool = Math.max(Math.min(most, Math.max(24, least)), pool - 6);
-                    }
+                    ease(24);
                 } else {
                     packet(this, c.there, Arrays.copyOf(out, length));
                     int playing = 0;
                     for (Sink s : sinks) if (s.streaming) playing++;
                     if (playing > 2) pool = Math.max(least, Math.min(pool, 35));
-                    else if (sequence % 500 == 0) pool = Math.min(most, pool + 4);
+                    else if (sequence % 500 == 0 && !(deaf && Ws.now() - eased < 30000)) pool = Math.min(most, pool + 4);
                 }
             }
             frames = 0;
             length = 13;
+        }
+
+        /** Notes how long an answer took. */
+        final void told(double ms) {
+            answered = Math.max(answered, ms);
+            told++;
+            if (ms > 200) late++;
+        }
+
+        /** Sends a little less from now on. */
+        final void ease(int to) {
+            if (Ws.now() - eased < 250) return;
+            eased = Ws.now();
+            pool = Math.max(Math.min(pool, Math.max(to, least)), pool - 6);
         }
 
         private void rest(double ms) {
@@ -1290,7 +1302,7 @@ class Bt {
         return s.toString();
     }
 
-    private static byte[] bytes(String hex) {
+    static byte[] bytes(String hex) {
         byte[] b = new byte[hex.length() / 2];
         for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
         return b;
