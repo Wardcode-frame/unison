@@ -170,6 +170,14 @@ public final class Main extends Activity {
         } else if (code == 4) {
             if (result == RESULT_OK) Session.dark = false;
             redraw();
+        } else if (code == 5) {
+            if (result != RESULT_OK) {
+                if (Session.now != null) Session.now.mixing = false;
+                return;
+            }
+            Session.dark = false;
+            toast("Now tap the speaker to connect it, then come back.");
+            startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
         } else if (result == RESULT_OK && data != null) {
             startForegroundService(new Intent(this, Session.class).setAction("share").putExtra("consent", data));
         }
@@ -267,7 +275,7 @@ public final class Main extends Activity {
             }
             b.append(Usb.find(this) != null).append(s.trouble());
             if (s.bt != null) {
-                b.append(s.bt.ready).append(s.bt.scanning);
+                b.append(s.bt.ready).append(s.bt.scanning).append(s.bt.deaf);
                 for (Bt.Sink k : s.bt.found) b.append(k.name);
             }
             for (Server.Peer p : peers) b.append(System.identityHashCode(p)).append(p.allowed);
@@ -354,7 +362,7 @@ public final class Main extends Activity {
             on.setChecked(l.on);
             on.setOnCheckedChangeListener((v, checked) -> {
                 l.on = l.chosen = checked;
-                if (l.sink != null && s.bt instanceof Phone) {
+                if (l.sink != null && s.bt instanceof Phone && !s.bt.deaf) {
                     // Only so many can be connected, so make room.
                     if (checked) s.bt.connect(l.sink);
                     else s.bt.disconnect(l.sink);
@@ -370,7 +378,28 @@ public final class Main extends Activity {
             if (!l.ready() && (l.on || !(s.bt instanceof Phone))) {
                 boolean busy = l.sink.state == Bt.State.CONNECTING;
                 text(c, busy ? "Connecting…" : l.sink.problem == null ? "Not connected" : l.sink.problem, 14, R.color.dim, false);
-                if (!busy && s.bt.ready) button(c, "Connect", false, v -> s.bt.connect(l.sink));
+                if (l.sink.picky) button(c, "Play to it through Android", true, v -> {
+                    boolean any = false, waiting = false;
+                    for (Bt.Sink k : s.bt.sinks) {
+                        any |= k.state == Bt.State.READY;
+                        waiting |= k.state == Bt.State.CONNECTING;
+                    }
+                    if (waiting) {
+                        toast("Wait until the other speakers are done connecting.");
+                    } else if (!any) {
+                        s.normal();
+                        bluetooth(4);
+                    } else if (!s.synced()) {
+                        // A speaker that waits too long for its first sound may give up, and could not be started again.
+                        toast("Start your music first.");
+                    } else {
+                        s.mix(all -> {
+                            if (all) bluetooth(5);
+                            else toast("One of the other speakers does not start. Switch it off here, then try again.");
+                        });
+                    }
+                });
+                else if (!busy && s.bt.ready && !s.bt.deaf) button(c, "Connect", false, v -> s.bt.connect(l.sink));
                 continue;
             }
             if (!l.on) continue;
@@ -431,7 +460,7 @@ public final class Main extends Activity {
         logs();
         button(page, "Stop sharing", false, v -> {
             s.quit();
-            if (Session.dark) bluetooth(4);
+            if (Session.dark && !radio().isEnabled()) bluetooth(4);
         });
     }
 
@@ -447,11 +476,13 @@ public final class Main extends Activity {
                         + "earbuds and calls disconnect from it.", 14, R.color.dim, false);
                 button(c, "Use my paired speakers", true, v -> several());
             } else {
-                text(c, s.trouble() != null ? s.trouble() : s.bt.ready ? "Android's own Bluetooth is off while Unison uses it." : "Getting ready…",
+                text(c, s.trouble() != null ? s.trouble() : s.bt.deaf ? "Android's own Bluetooth is on again. It can play to one more speaker: "
+                        + "connect it in the Bluetooth settings below." : s.bt.ready ? "Android's own Bluetooth is off while Unison uses it." : "Getting ready…",
                         14, R.color.dim, false);
                 button(c, "Back to normal Bluetooth", false, v -> {
                     s.normal();
-                    bluetooth(4);
+                    if (radio().isEnabled()) redraw();
+                    else bluetooth(4);
                 });
             }
             return;

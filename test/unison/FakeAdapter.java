@@ -11,8 +11,12 @@ final class FakeAdapter implements Bt.Port {
         final String name;
         /** Too old to know "get all capabilities" and delay reports. */
         boolean old;
+        /** Misses the first question, and says that it does not know one in a way of its own, like a JBL Clip 3. */
+        boolean odd;
+        /** How often it was asked what was agreed on, told to pause, and answered when it hung up. */
+        volatile int checks, pauses, byes;
         byte[] key;
-        int handle, there, media, remote, sdp, starts;
+        int handle, there, media, remote, sdp, starts, missed;
         volatile int replies;
         /** Whether it has heard that music plays, and that it does not. Some stay silent until then. */
         volatile boolean playing, paused;
@@ -283,11 +287,29 @@ final class FakeAdapter implements Bt.Port {
     }
 
     private void answer(Speaker s, int label, int what, byte[] p) {
-        if ((p[0] & 3) != 0) return;
+        if ((p[0] & 3) != 0) {
+            if ((p[0] & 3) == 2 && what == 8) s.byes++;
+            return;
+        }
         Object reply = new byte[0];
         switch (what) {
-            case 1: reply = b(4 | 2, 8, 8, 8, 12, 8); break; // One end that is taken, then two that are free
+            case 1:
+                if (s.odd && s.missed++ == 0) return;
+                reply = b(4 | 2, 8, 8, 8, 12, 8); break; // One end that is taken, then two that are free
+            case 4:
+                s.checks++;
+                if (s.odd) {
+                    say(s, s.there, label, 0);
+                    return;
+                }
+                reply = b(1, 0);
+                break;
+            case 9: s.pauses++; break;
             case 12:
+                if (s.odd) {
+                    say(s, s.there, label, 0);
+                    return;
+                }
                 if (s.old) {
                     say(s, s.there, label | 1, 12);
                     return;
@@ -305,6 +327,11 @@ final class FakeAdapter implements Bt.Port {
             default:
         }
         say(s, s.there, label | 2, what, reply);
+    }
+
+    /** Ends the stream, as some speakers do before they switch off. */
+    void hang(Speaker s) {
+        radio.execute(() -> say(s, s.there, 0x70, 8, 8));
     }
 
     void vanish(Speaker s) {

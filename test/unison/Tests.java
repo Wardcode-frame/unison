@@ -21,6 +21,7 @@ public final class Tests {
         linking();
         sbc();
         bluetooth();
+        awake();
         firmware();
         System.out.println("java: all passed in " + (System.nanoTime() - start) / 1000000 + " ms");
         System.exit(0);
@@ -457,6 +458,41 @@ public final class Tests {
         next.start(); // Unplugged before it could start
         check(next.sinks.get(0).state == Bt.State.OFF && "unplugged".equals(next.problem), "unplugged");
         check(b.faults.isEmpty(), b.faults.toString());
+    }
+
+    /** Keeps the links awake, and plays on to speakers that can no longer be heard. */
+    static void awake() throws Exception {
+        FakeAdapter a = new FakeAdapter();
+        FakeAdapter.Speaker one = new FakeAdapter.Speaker(1, "Polite"), two = new FakeAdapter.Speaker(2, "Odd");
+        two.odd = two.old = true;
+        a.speakers.addAll(List.of(one, two));
+        Bt bt = a.bt = new Bt(a, "010203040506 - Polite\n020203040506 - Odd\n", () -> {}) {
+            @Override boolean sleepy() {
+                return true;
+            }
+        };
+        bt.patience = 100;
+        bt.start();
+        eventually(() -> bt.sinks.size() == 2 && bt.sinks.stream().allMatch(s -> s.state == Bt.State.READY), "both connect, however odd: " + bt.save());
+        check(!bt.sinks.get(0).streaming && bt.begin() && one.starts == 1 && two.starts == 1, "both start before there is music");
+        List<Player> players = new ArrayList<>();
+        for (Bt.Sink s : bt.sinks) players.add(new Player(s));
+        for (Player p : players) p.start();
+        eventually(() -> one.checks > 1 && two.checks > 1, "both are kept awake");
+
+        bt.deaf = true;
+        int before = one.packets.size();
+        players.get(0).close();
+        new Player(bt.sinks.get(0)).start();
+        eventually(() -> one.packets.size() > before + 5, "plays again");
+        check(one.pauses == 0 && one.starts == 1, "without being asked, since it could not answer");
+        a.hang(one);
+        eventually(() -> one.byes == 1, "a speaker that hangs up gets its answer");
+        eventually(() -> bt.sinks.get(0).state == Bt.State.OFF && bt.sinks.get(0).problem != null, "and is not looked for");
+        check(bt.sinks.get(1).streaming, "while the other plays on");
+        bt.close();
+        eventually(() -> a.closed, "closes");
+        check(a.faults.isEmpty(), a.faults.toString());
     }
 
     /** A Realtek adapter gets the part of the file that fits it, with the version and configuration at the end. */

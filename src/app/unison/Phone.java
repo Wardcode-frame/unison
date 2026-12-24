@@ -40,6 +40,8 @@ final class Phone extends Bt {
             if (kind == 2) return;
             synchronized (Phone.this) {
                 if (on) seen.add(d.getAddress());
+                // Nothing else tells once Android's music service is back.
+                if (!on && deaf) for (Link l : new ArrayList<>(links.values())) if (l.device.equals(d)) l.close();
                 if (kind == 1) {
                     tells = true;
                     if (on) up.add(d.getAddress());
@@ -54,6 +56,7 @@ final class Phone extends Bt {
         super(null, speakers, changed);
         this.context = context.getApplicationContext(); // It has to outlive the service for a moment
         this.radio = radio;
+        patience = 2500;
         IntentFilter f = new IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED);
         f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
         // The same, as some versions of Android call it while Bluetooth is off.
@@ -141,6 +144,7 @@ final class Phone extends Bt {
                 // The remote control needs the same. Leave it out the second time, in case it is what bothers the speaker.
                 if (s.spare > 0) Server.thread("remote", () -> l.open(2, AVCTP));
                 l.open(3, AVDTP);
+                l.queued = true;
             }
             l.start();
         } catch (IOException e) {
@@ -159,6 +163,10 @@ final class Phone extends Bt {
         return 1;
     }
 
+    @Override boolean sleepy() {
+        return true;
+    }
+
     @Override Channel channel(Sink s, int psm) throws IOException {
         Link l;
         synchronized (this) {
@@ -171,7 +179,14 @@ final class Phone extends Bt {
         }
         if (s.signal != null) {
             if (l.open.size() < 2) {
-                if (!l.open(1, AVDTP)) throw new IOException(refusal());
+                // Android refuses another one to a speaker with only the plain mode, unless it can wait for the link.
+                // If the link is fine, the speaker itself refused the one that did wait, and would do so again.
+                if (l.queued && !l.closed && (l.linked() || s.spare == 0)) {
+                    s.picky = true;
+                    s.spare = 0;
+                    throw new IOException("This speaker only works with Android's own Bluetooth. That can play to one speaker next to the others.");
+                }
+                if (l.queued || !l.open(1, AVDTP)) throw new IOException(refusal());
                 l.listen(l.open.get(1));
             }
         }
@@ -186,8 +201,8 @@ final class Phone extends Bt {
     @Override synchronized void packet(Sink s, int cid, byte[] p) {
         Link l = links.get(s);
         if (l == null || l.closed) return;
-        if (cid != 1) note(s, "> " + hex(p));
-        (cid == 2 ? l.answers : s.queue).add(join(cid, p));
+        if (cid != 1 && !(cid == 0 && s.streaming && p[1] == 4)) note(s, "> " + hex(p));
+        (cid == 2 ? l.answers : cid == 0 ? l.signals : s.queue).add(join(cid, p));
         notifyAll();
     }
 
@@ -214,11 +229,13 @@ final class Phone extends Bt {
         final List<BluetoothSocket> open = new CopyOnWriteArrayList<>();
         /** Whether both of these were opened at once. */
         boolean together;
+        /** Whether its channels had to be opened while the link was down. */
+        boolean queued;
         /** Whether Android left a question for a channel unanswered. */
         volatile boolean silent;
         // Guarded by the outer class.
-        /** What to say on the remote control's channel. */
-        final ArrayDeque<byte[]> answers = new ArrayDeque<>();
+        /** What to say on the remote control's channel, and on the one for signals. */
+        final ArrayDeque<byte[]> answers = new ArrayDeque<>(), signals = new ArrayDeque<>();
         private final List<BluetoothSocket> sockets = new ArrayList<>();
         volatile boolean closed;
         /** Where the speaker answered. */
@@ -296,7 +313,7 @@ final class Phone extends Bt {
             c.accepted = c.agreed = true;
             s.control = c;
             answers.clear();
-            Server.thread("remote answers", () -> send(b, c));
+            Server.thread("remote answers", () -> send(answers, b, c));
             Server.thread("remote", () -> {
                 read(b, p -> {
                     if (s.control == c) avrcp(s, c, p);
@@ -357,7 +374,8 @@ final class Phone extends Bt {
                 if (together && heard == open.get(1)) Collections.swap(open, 0, 1);
                 s.handle = 0;
             }
-            Server.thread("speaker", () -> send(null, null)).setPriority(Thread.MAX_PRIORITY);
+            Server.thread("signals", () -> send(signals, null, null));
+            Server.thread("speaker", () -> send(s.queue, null, null)).setPriority(Thread.MAX_PRIORITY);
         }
 
         /** Hears what the speaker says on one of the two channels, until it is closed. */
@@ -381,7 +399,7 @@ final class Phone extends Bt {
             try {
                 for (int n; (n = b.getInputStream().read(in)) >= 0; ) {
                     byte[] p = Arrays.copyOf(in, n);
-                    note(s, "< " + hex(p));
+                    if (open.isEmpty() || b != open.get(0) || !routine(s, p)) note(s, "< " + hex(p));
                     synchronized (Phone.this) {
                         try {
                             if (!closed) to.accept(p);
@@ -395,9 +413,8 @@ final class Phone extends Bt {
             }
         }
 
-        /** Sends what is queued: signals and music, or for the remote control only its answers, so that neither waits for the other. */
-        private void send(BluetoothSocket remote, Channel c) {
-            ArrayDeque<byte[]> queue = remote == null ? s.queue : answers;
+        /** Sends what is queued for one channel. Each has its own thread, so that none waits for another. */
+        private void send(ArrayDeque<byte[]> queue, BluetoothSocket remote, Channel c) {
             try {
                 while (true) {
                     byte[] p = null;
@@ -405,7 +422,9 @@ final class Phone extends Bt {
                         while (!closed && (c == null || s.control == c) && (p = queue.poll()) == null) Phone.this.wait();
                     }
                     if (p == null) break;
+                    double start = Ws.now();
                     (remote != null ? remote : open.get(p[0])).getOutputStream().write(p, 1, p.length - 1);
+                    if (queue == s.queue) s.held = Math.max(s.held, Ws.now() - start);
                 }
             } catch (IOException | InterruptedException | RuntimeException e) {
                 note(s, (remote == null ? "" : "remote ") + "channel broke: " + e.getMessage());

@@ -51,6 +51,8 @@ public final class Session extends Service {
     /** Whether Bluetooth went off for Unison, so that the start screen can offer to turn it on again. */
     static boolean dark;
     private BroadcastReceiver back;
+    /** Whether Bluetooth is about to come on for one more speaker, which Android plays to itself. */
+    boolean mixing;
     /** The adapter for more Bluetooth speakers, or null while none is plugged in and allowed. */
     Bt bt;
     private String plugged, refused;
@@ -302,6 +304,7 @@ public final class Session extends Service {
      */
     void several(String speakers, boolean resume) {
         dark = true;
+        mixing = false;
         if (bt != null) bt.close();
         boolean[] paused = {resume};
         Phone[] made = new Phone[1];
@@ -322,14 +325,54 @@ public final class Session extends Service {
             back = new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent i) {
                     int state = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, 0);
-                    // Leave before Android's music service needs the channel.
-                    if (state == BluetoothAdapter.STATE_TURNING_ON || state == BluetoothAdapter.STATE_ON) normal();
+                    if (!(bt instanceof Phone) || state == BluetoothAdapter.STATE_OFF) return;
+                    if (bt.deaf) {
+                        if (state == BluetoothAdapter.STATE_TURNING_OFF) normal();
+                    } else if (state == BluetoothAdapter.STATE_TURNING_ON && mixing) {
+                        mix();
+                    } else if (state == BluetoothAdapter.STATE_TURNING_ON || state == BluetoothAdapter.STATE_ON) {
+                        // Leave before Android's music service needs the channel.
+                        normal();
+                    }
                 }
             };
             registerReceiver(back, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
         }
         bt.start();
         outputs();
+    }
+
+    /**
+     * Gets the speakers ready for Android's Bluetooth to come back on. They go on playing then, but no longer hear
+     * questions, so all of them have to be started before.
+     *
+     * @param then what to do next, with whether all of them did start
+     */
+    void mix(java.util.function.Consumer<Boolean> then) {
+        Bt b = bt;
+        Server.thread("mix", () -> {
+            boolean all = b.begin();
+            main.post(() -> {
+                if (now != this || bt != b) return;
+                mixing = all;
+                then.accept(all);
+            });
+        });
+    }
+
+    /** Android's Bluetooth is coming on. */
+    private void mix() {
+        Log.add("Android's own Bluetooth joins in");
+        mixing = false;
+        boolean resume = hearing();
+        Bt b = bt;
+        b.deaf = true;
+        // None of these can connect any more.
+        for (Bt.Sink s : b.sinks) if (s.state != Bt.State.READY || !s.streaming) b.remove(s);
+        outputs();
+        main.postDelayed(() -> {
+            if (bt == b && resume && !hearing()) play();
+        }, 6000);
     }
 
     /** Presses play in the music app. */
@@ -355,6 +398,7 @@ public final class Session extends Service {
     void normal() {
         if (!(bt instanceof Phone)) return;
         Log.add("Back to Android's own Bluetooth");
+        mixing = false;
         bt.close();
         bt = null;
         outputs();
@@ -596,18 +640,20 @@ public final class Session extends Service {
         if (!any && lost && locals.containsKey(best)) locals.get(best).on = true;
         List<Player> active = new ArrayList<>();
         for (Local l : locals.values()) {
-            boolean want = l.on && synced() && l.ready();
+            // One that could not be started again goes on in silence.
+            boolean want = (l.on || l.sink != null && bt.deaf) && synced() && l.ready();
             if (want && l.player == null) {
                 l.speaker = l.sink == null ? new Speaker(l.device) : null;
                 l.player = new Player(l.sink == null ? l.speaker : l.sink);
-                l.player.volume(l.volume);
                 l.player.trim(l.trim);
                 l.player.start();
             } else if (!want && l.player != null) {
                 l.player.close();
                 l.player = null;
             }
-            if (l.player != null) active.add(l.player);
+            if (l.player == null) continue;
+            l.player.volume(l.on ? l.volume : 0);
+            active.add(l.player);
         }
         players = active.toArray(new Player[0]);
         changed();

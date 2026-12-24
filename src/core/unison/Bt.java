@@ -53,6 +53,10 @@ class Bt {
     // Guarded by this.
     volatile boolean gone;
     private boolean closing;
+    /** How long to wait for the first answer before asking again. */
+    int patience = 6000;
+    /** Whether speakers cannot be heard any more, only played to. */
+    volatile boolean deaf;
     private boolean inquiring;
     private final ArrayDeque<byte[]> commands = new ArrayDeque<>();
     private int slots = 1, asked;
@@ -87,9 +91,10 @@ class Bt {
     /** Notes how each speaker is doing. */
     synchronized void status() {
         for (Sink s : sinks) {
-            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, streaming %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, quality %d, up to %d bytes, delay %.0f, remote %b",
-                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
+            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, streaming %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, held up %.0f ms, answers in %.0f ms, quality %d, up to %d bytes, delay %.0f, remote %b",
+                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.held, s.answered, s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
             s.peak = 0;
+            s.held = s.answered = 0;
         }
     }
 
@@ -152,10 +157,27 @@ class Bt {
     void connect(Sink s) {
         s.state = State.CONNECTING;
         s.problem = null;
+        s.picky = false;
         s.tries = 0;
         s.spare = spare();
         submit(() -> open(s));
         changed.run();
+    }
+
+    /** Starts all speakers that are ready, even if there is no music now, and returns whether all of them play. */
+    final boolean begin() {
+        synchronized (this) {
+            for (Sink s : sinks) if (s.state == State.READY && !s.streaming) s.ask(Ws.now());
+        }
+        return pause(() -> {
+            for (Sink s : sinks) if (s.state == State.READY && !s.streaming) return false;
+            return true;
+        }, 2000);
+    }
+
+    /** Whether the link to a speaker may fall asleep while music plays, unless something is asked now and then. */
+    boolean sleepy() {
+        return false;
     }
 
     /** How often to try again when a speaker does not connect at first. */
@@ -460,8 +482,9 @@ class Bt {
 
     /** Tries a few times to get a speaker back, but not forever: each try costs the others some radio time. */
     private void again(Sink s) {
-        if (gone || s.tries >= 3) {
+        if (gone || deaf || s.tries >= 3) {
             s.state = State.OFF;
+            if (deaf) s.problem = "The connection was lost. Go back to normal Bluetooth, then start again.";
             return;
         }
         try {
@@ -558,7 +581,8 @@ class Bt {
         }
         Channel signal = s.signal;
         if (signal == null || !pause(() -> signal.open() || signal.refused, 5000) || signal.refused) throw new IOException("This does not seem to be a speaker.");
-        byte[] ends = ask(s, 1);
+        byte[] ends = null;
+        for (int waited = 0; ends == null && waited < 7500; waited += patience) ends = ask(s, 1); // Some miss the first question
         for (int i = 0; ends != null && i + 1 < ends.length; i += 2) {
             // Audio, receiving, not in use.
             if ((ends[i] & 2) != 0 || (ends[i + 1] & 0xf8) != 8) continue;
@@ -866,7 +890,7 @@ class Bt {
             s.reply = null;
             if (s.signal == null) throw new IOException("The connection was lost.");
             s.waiting = tell(s, what, params);
-            if (!pause(() -> s.waiting < 0 || s.handle < 0, 6000)) return null;
+            if (!pause(() -> s.waiting < 0 || s.handle < 0, what == 1 ? patience : 6000)) return null;
             if (s.handle < 0) throw new IOException("The connection was lost.");
             return s.reply;
         }
@@ -878,9 +902,27 @@ class Bt {
         return s.label | what << 8;
     }
 
+    /** Whether this only answers the question that keeps the link awake, which would fill the log. */
+    final boolean routine(Sink s, byte[] p) {
+        int c = s.checking;
+        return c >= 0 && p.length > 0 && (p[0] & 0xf0) == (c & 0xf0);
+    }
+
     final void avdtp(Sink s, Channel c, byte[] p) {
-        int label = p[0] & 0xf0, type = p[0] & 3, what = p[1] & 0x3f;
+        int label = p[0] & 0xf0, type = p[0] & 3, what = p.length > 1 ? p[1] & 0x3f : 0;
         if ((p[0] & 0x0c) != 0) return; // Split messages. None that matter here are long enough.
+        if (s.waiting >= 0 && (s.waiting & 0xf0) == label && (type == 1 || what == 0)) {
+            // It does not know the question. Some say so in a way that looks like a question of their own.
+            s.waiting = -1;
+            return;
+        }
+        if (s.checking >= 0 && (s.checking & 0xf0) == label && (type == 1 || what == 0 || type != 0 && what == s.checking >> 8)) {
+            // Even a no shows that the link is awake.
+            s.answered = Math.max(s.answered, s.lag = Ws.now() - s.checked);
+            s.checking = -1;
+            s.missed = 0;
+            return;
+        }
         if (type != 0) {
             if (s.waiting == (label | what << 8)) {
                 if (type == 2) s.reply = Arrays.copyOfRange(p, 2, p.length);
@@ -921,7 +963,14 @@ class Bt {
                 return;
         }
         packet(s, c.there, join(label | 2, what, yes));
-        if (what == 8 || what == 10) drop(s);
+        if (what != 8 && what != 10) return;
+        s.askedAt = Ws.now() + 10000;
+        Server.thread("hang up", () -> {
+            pause(() -> gone, 300); // Let it hear the answer first
+            synchronized (this) {
+                if (s.signal == c) drop(s);
+            }
+        });
     }
 
     // ---- Remote control (AVRCP over AVCTP) ----
@@ -983,9 +1032,15 @@ class Bt {
         private volatile boolean forgotten;
         private boolean named, secret, starting;
         int spare;
+        /** Whether only Android's own music service can play to it. */
+        volatile boolean picky;
         /** Whether it played since it connected. */
         boolean played;
         private int asks, step, tries, flying, label, waiting = -1, end, least;
+        /** The question that keeps the link awake, or -1, how many in a row had no answer, and how long the last one took. */
+        private volatile int checking = -1;
+        private int missed;
+        private double checked, lag;
         private byte[] reply;
         private final Map<Integer, Channel> channels = new HashMap<>();
         Channel signal;
@@ -995,7 +1050,7 @@ class Bt {
         private ByteArrayOutputStream partial;
 
         // Playing. Only the player's thread touches the encoder.
-        private volatile boolean streaming;
+        volatile boolean streaming;
         private volatile double delay = DELAY, origin = Double.NaN;
         private volatile long written;
         private volatile float gain = 1;
@@ -1009,6 +1064,10 @@ class Bt {
         private final byte[] out = new byte[1100];
         /** Packets the radio had no time for. */
         volatile int dropped;
+        private double eased;
+        /** The longest that the radio held up the music, and took for an answer, since the last look. */
+        volatile double held;
+        private volatile double answered;
 
         Sink(byte[] address, String name) {
             this.address = address;
@@ -1017,8 +1076,9 @@ class Bt {
 
         void clear() {
             handle = -1;
-            asks = flying = 0;
-            waiting = -1;
+            asks = flying = missed = 0;
+            askedAt = 0;
+            waiting = checking = -1;
             streaming = starting = secret = played = false;
             delay = DELAY;
             for (Channel c : channels.values()) c.refused = true;
@@ -1047,6 +1107,14 @@ class Bt {
             return cid;
         }
 
+        /** Asks it to play. */
+        private void ask(double now) {
+            askedAt = now;
+            checking = -1;
+            starting = true;
+            tell(this, 7, end);
+        }
+
         private boolean opening() {
             for (Channel c : channels.values()) if (c.psm == AVDTP && !c.refused) return true;
             return false;
@@ -1057,15 +1125,13 @@ class Bt {
                 origin = Double.NaN;
                 synchronized (Bt.this) {
                     if (state == State.READY && signal != null && Ws.now() - askedAt > 1500) {
-                        askedAt = Ws.now();
                         if (asks++ == 4) {
                             state = State.OFF;
                             problem = refusal();
                             drop(this);
                             changed.run();
                         } else {
-                            starting = true;
-                            tell(this, 7, end);
+                            ask(Ws.now());
                         }
                     }
                 }
@@ -1073,6 +1139,7 @@ class Bt {
                 return;
             }
             double now = Ws.now();
+            if (sleepy()) stir(now);
             // The first sound, or the first after a hold-up too long for the speaker to bridge.
             if (Double.isNaN(origin) || origin + written / 48. < now - 150) {
                 written = filled = frames = 0;
@@ -1096,6 +1163,25 @@ class Bt {
             rest(origin + written / 48. - Ws.now() - 20);
         }
 
+        /**
+         * Keeps the link awake. Android puts it to sleep five seconds after an app last heard something on it, music
+         * or not, and speakers may ask for that too. Then it wakes up only every half second, and so does the music.
+         * Whatever an app sends on a channel that was answered last wakes it up again.
+         */
+        private void stir(double now) {
+            // Android notes at most once a second that a channel is quiet, and only then does the next question count.
+            // Ask sooner if the last answer was as late as that of a sleeping link.
+            double since = now - checked;
+            if (since < (deaf ? 500 : checking >= 0 ? 1500 : missed > 2 ? 5000 : lag > 120 ? 250 : 500)) return;
+            synchronized (Bt.this) {
+                if (signal == null || waiting >= 0) return;
+                if (checking >= 0 && !deaf) missed++;
+                checked = now;
+                // What was agreed on? Harmless, and allowed at any time. So is asking what there is, if it ignores that.
+                checking = missed > 2 ? tell(this, 1) : tell(this, 4, end);
+            }
+        }
+
         private void encode() {
             Channel c = media;
             if (c == null) { // Lost just now. The rest of this packet has nowhere to go.
@@ -1117,7 +1203,10 @@ class Bt {
                 } else if (queue.size() > 12) {
                     // The radio cannot keep up: skip this one, and send a little less from now on.
                     dropped++;
-                    pool = Math.max(Math.min(most, Math.max(24, least)), pool - 6);
+                    if (Ws.now() - eased > 250) {
+                        eased = Ws.now();
+                        pool = Math.max(Math.min(most, Math.max(24, least)), pool - 6);
+                    }
                 } else {
                     packet(this, c.there, Arrays.copyOf(out, length));
                     int playing = 0;
@@ -1151,10 +1240,11 @@ class Bt {
         /** Stops the music. The speaker stays connected. */
         @Override public void close() {
             synchronized (Bt.this) {
+                origin = Double.NaN;
+                if (deaf) return; // It could not be started again
                 if ((streaming || starting) && signal != null) tell(this, 9, end);
                 starting = false;
                 plays(false);
-                origin = Double.NaN;
                 askedAt = 0;
             }
         }
