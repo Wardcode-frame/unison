@@ -612,7 +612,7 @@ public final class Session extends Service {
             // Music apps may pause when Bluetooth goes off or comes on.
             main.postDelayed(() -> {
                 if (own != keeper) return;
-                if (resume && !hearing()) play();
+                if (resume && !hearing() && (ok || plays())) play();
                 resume = false;
             }, 3000);
         });
@@ -635,10 +635,15 @@ public final class Session extends Service {
         Bt b = bt;
         if (b == null || !b.deaf || at - heardAt > 300) return;
         main.postDelayed(() -> {
-            boolean plays = false;
-            for (Local l : locals.values()) plays |= l.sink != null && l.on && l.ready();
-            if (now == this && bt == b && plays && heardAt < at + 1000) play();
+            if (now == this && bt == b && plays() && synced() && heardAt < at + 1000) play();
         }, 1500);
+    }
+
+    /** Whether Unison itself plays to a speaker. */
+    private boolean plays() {
+        boolean any = false;
+        for (Local l : locals.values()) any |= l.sink != null && l.on && l.ready();
+        return any;
     }
 
     /** Presses play unless the music goes on by itself. It takes a moment to show whether it did pause. */

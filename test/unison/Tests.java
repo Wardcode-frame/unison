@@ -20,6 +20,7 @@ public final class Tests {
         trims();
         linking();
         sbc();
+        counts();
         bluetooth();
         awake();
         firmware();
@@ -350,6 +351,69 @@ public final class Tests {
             sum.update(out, 3, n);
         }
         check(sum.getValue() == SBC, "SBC output changed: " + sum.getValue());
+    }
+
+    /**
+     * Plays a minute over a radio with one buffer, where each packet takes so long, and gives back how many had to
+     * wait outside of Android at most, and how many inside.
+     */
+    static int[] radio(int answer, int jitter, int learnt, double packet) {
+        Random random = new Random(1);
+        Count c = new Count();
+        for (int i = 0; i < 4; i++) c.measure(learnt + random.nextInt(jitter + 1));
+        c.sure = -Count.MOST;
+        int sent = 0, held = 0, inside = 0, most = 0, before = 0, room = 0;
+        int asked = 0, answered = -1;
+        double free = 0, next = 0;
+        int[] all = new int[60000];
+        for (int now = 0; now < 60000; now++) {
+            if (now >= next) {
+                next += 128 * 8 / 48.;
+                held++;
+            }
+            if (now == asked) before = sent;
+            // The question takes the next free place in the radio, and then a packet does.
+            if (answered < 0 && now >= asked && now >= free) {
+                answered = now + answer + random.nextInt(jitter + 1);
+                free = now + 1;
+            } else if (now >= free && inside > 0) {
+                inside--;
+                free = now + packet;
+            }
+            if (answered >= 0 && now >= answered) {
+                room = c.answer(now - asked, before, room);
+                c.sent(sent);
+                answered = -1;
+                asked = now + (c.busy ? 3 : 1000);
+            }
+            if (asked > now + 3 && sent - c.sure > 20) asked = now + 1;
+            for (; held > 0 && sent < room; held--) {
+                sent++;
+                inside++;
+            }
+            all[now] = held;
+            most = Math.max(most, inside);
+        }
+        int early = 0, late = 0;
+        for (int i = 0; i < all.length; i++) {
+            if (i < 15000) early = Math.max(early, all[i]);
+            else late = Math.max(late, all[i]);
+        }
+        return new int[] {early, late, most};
+    }
+
+    static void counts() {
+        for (int answer : new int[] {5, 12, 20, 35, 60}) {
+            for (int jitter : new int[] {0, 8, 30}) {
+                int[] r = radio(answer, jitter, answer, 4);
+                check(r[0] < 15 && r[1] < 15, "nothing is held back on a good radio: " + answer + " + " + jitter + " ms, " + r[0] + " " + r[1]);
+            }
+            for (int packet : new int[] {30, 45, 80}) {
+                int[] r = radio(answer, 0, answer, packet);
+                check(r[2] < 120, "Android's queue never fills up: " + answer + ", " + packet + " ms, " + r[2]);
+            }
+        }
+        check(radio(40, 0, 10, 4)[1] < 15, "a speaker that became slower is measured again");
     }
 
     static void bluetooth() throws Exception {
