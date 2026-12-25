@@ -8,7 +8,7 @@ package unison;
  */
 public final class Count {
     /** So many packets may be unaccounted for. */
-    public static final int MOST = 80;
+    public static final int MOST = 60;
     /** So many may wait when it begins. More would have shown before, and it takes a moment to learn. */
     private static final int BEGIN = 40;
     /** Up to which packet all are gone. */
@@ -32,6 +32,8 @@ public final class Count {
 
     /** Takes an answer from a time when nothing waits. */
     public void measure(double took) {
+        if (took * 4 + 40 < usual) sum = measured = 0; // The ones before came from a link that was asleep
+        if (measured > 0) took = Math.min(took, usual * 3 + 40);
         if (measured > 0) spread += (Math.abs(took - usual) - spread) / measured;
         sum += took;
         usual = sum / ++measured;
@@ -51,7 +53,7 @@ public final class Count {
      */
     public int answer(double took, int before, int room) {
         // Doubts for so long may just mean that it became slower. Stop until nothing can wait any more, and see.
-        boolean rests = doubts > 50;
+        boolean rests = doubts > 20;
         if (rests && sure < before) {
             sum = measured = 0;
         } else if (rests || usual == 0) {
@@ -64,17 +66,18 @@ public final class Count {
         if (asked > 3 && recent < usual + Math.max(7, Math.min(10, 20 - usual)) + spread / 2) {
             sure = before;
             doubts = 0;
-            usual += (recent - usual) * .05;
+            // What it took with nothing waiting may well come back, so forget that slowly.
+            usual += (recent - usual) * (recent < usual ? .01 : .05);
             spread += (Math.min(Math.abs(took - usual), 3 * spread + 5) - spread) * .05;
         } else {
             sure = Math.min(before, sure + 1);
             if (before >= room) doubts++;
         }
-        return doubts > 50 ? room : sure + MOST;
+        return doubts > 20 ? room : sure + MOST;
     }
 
     /** Looks how many are sent by now. */
     public void sent(int all) {
-        busy = doubts > 50 || all - sure > 20;
+        busy = doubts > 20 || all - sure > 20;
     }
 }

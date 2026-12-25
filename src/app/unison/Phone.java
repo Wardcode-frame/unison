@@ -561,7 +561,7 @@ final class Phone extends Bt {
                         s.usual = (int) count.usual;
                         if (count.doubts > 0) s.doubts++;
                         if (late > 1) s.ease(35);
-                        if (count.doubts > 20) s.ease(24);
+                        if (count.doubts > 10) s.ease(24);
                     }
                     count.sent(sent);
                     if (free) pause(() -> closed, 3000);

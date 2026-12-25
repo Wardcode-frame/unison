@@ -442,6 +442,7 @@ public final class Session extends Service {
     void several() {
         dark = true;
         greeting = held = false;
+        resume &= hearing(); // Or someone paused it since
         // One that is switched off takes ten seconds to give up on, so begin with those that worked before.
         String[] order = speakers.split("\n");
         Set<String> played = kept("played");

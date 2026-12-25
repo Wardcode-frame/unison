@@ -85,7 +85,7 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   packets, about four seconds) could never send on it again, and that speaker would stay silent. So Unison counts. It
   keeps asking for the missing channel (PSM 0x1001). Android sends the question ahead of waiting music, but only once
   the radio has room, and then the next packet of music follows. So each refusal means that at least one packet left,
-  and no more than 80 may be unaccounted for. Once 20 are, it asks without a break. If the refusals then come as fast
+  and no more than 60 may be unaccounted for. Once 20 are, it asks without a break. If the refusals then come as fast
   as usual on average, none waits, because the radio would be full of music otherwise. In doubt the music goes on with
   one packet for each refusal, and if that lasts, it stops until none can wait any more and measures again what is usual.
 - That can still be wrong if a speaker answers slowly and the radio is only just too slow. A full channel shows, because
