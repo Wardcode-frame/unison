@@ -57,6 +57,8 @@ class Bt {
     int patience = 6000;
     /** Whether speakers cannot be heard any more, only played to. */
     volatile boolean deaf;
+    /** Whether it may become {@link #deaf} at any moment, so that no more may wait in Android than then. */
+    volatile boolean soon;
     private boolean inquiring;
     private final ArrayDeque<byte[]> commands = new ArrayDeque<>();
     private int slots = 1, asked;
@@ -91,10 +93,11 @@ class Bt {
     /** Notes how each speaker is doing. */
     synchronized void status() {
         for (Sink s : sinks) {
-            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, streaming %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, held up %.0f ms, answers in %.0f ms, quality %d, up to %d bytes, delay %.0f, remote %b",
-                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.held, s.answered, s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
+            if (s.state != State.OFF) note(s, String.format(Locale.ROOT, "%s, %b, %d packets, loudest %.0f%%, volume %.0f%%, %d skipped, %d waiting, held up %.0f ms (%d times), answers in %.0f ms (usually %d, %d doubts), quality %d, up to %d bytes, delay %.0f, remote %b",
+                    s.state, s.streaming, s.sequence, s.peak / 327.68, s.gain * 100, s.dropped, s.queue.size(), s.held, s.stuck, s.answered, s.usual, s.doubts, s.pool, s.media == null ? 0 : s.media.mtu, s.delay, s.control != null));
             s.peak = 0;
             s.held = s.answered = 0;
+            s.stuck = 0;
         }
     }
 
@@ -510,6 +513,7 @@ class Bt {
                     return;
                 }
                 s.state = State.READY;
+                s.picky = false; // It may have been until this try
                 s.tries = 0;
                 s.problem = null;
             }
@@ -920,7 +924,7 @@ class Bt {
         }
         if (s.checking >= 0 && (s.checking & 0xf0) == label && (type == 1 || what == 0 || type != 0 && what == s.checking >> 8)) {
             // Even a no shows that the link is awake.
-            s.answered = Math.max(s.answered, s.lag = Ws.now() - s.checked);
+            s.told(s.lag = Ws.now() - s.checked);
             s.checking = -1;
             s.missed = 0;
             return;
@@ -932,7 +936,7 @@ class Bt {
             } else if (what == 7 && s.starting) {
                 s.starting = false;
                 s.plays(type == 2);
-                if (s.streaming) s.asks = Integer.MIN_VALUE; // It plays, so from now on be patient
+                if (s.streaming) s.asks = -200; // It plays, so from now on be patient, for five minutes
             }
             return;
         }
@@ -1036,8 +1040,12 @@ class Bt {
         int spare;
         /** Whether only Android's own music service can play to it. */
         volatile boolean picky;
+        /** Whether that is only a guess, after a short try. */
+        volatile boolean hasty;
         /** Whether it did not answer at all the last time. */
         volatile boolean absent;
+        /** Whether it is known to work. */
+        boolean trusted;
         /** Whether it played since it connected. */
         boolean played;
         private int asks, step, tries, flying, label, waiting = -1, end, least;
@@ -1062,7 +1070,8 @@ class Bt {
         /** The loudest sample since the last look. */
         private volatile int peak;
         private volatile double askedAt;
-        private int most, pool, filled, frames, length, sequence, time, even;
+        int sequence;
+        private int most, pool, filled, frames, length, time, even;
         private final Sbc sbc = new Sbc();
         private final float[] block = new float[Sbc.FRAME * 2];
         private final byte[] out = new byte[1100];
@@ -1072,6 +1081,12 @@ class Bt {
         /** The longest that the radio held up the music, and took for an answer, since the last look. */
         volatile double held;
         private volatile double answered;
+        /** How often either took long, and how many answers there were. */
+        volatile int stuck;
+        /** How long answers take in the middle, and how many of them came while the music had to wait for them. */
+        int usual, doubts;
+        /** How many frames a packet should have at least while {@link #deaf}. */
+        volatile int few = 8;
 
         Sink(byte[] address, String name) {
             this.address = address;
@@ -1124,7 +1139,8 @@ class Bt {
             return false;
         }
 
-        @Override public void write(short[] pcm, int n) {
+        /** One at a time, because the last player may not be done yet when the next one starts. */
+        @Override public synchronized void write(short[] pcm, int n) {
             if (!streaming) {
                 origin = Double.NaN;
                 synchronized (Bt.this) {
@@ -1186,6 +1202,12 @@ class Bt {
             }
         }
 
+        /** How many frames fit into a packet at the lowest quality. */
+        final int largest() {
+            Channel c = media;
+            return c == null ? 15 : Math.max(1, Math.min(15, (Math.min(1017, c.mtu) - 13) / Sbc.length(least)));
+        }
+
         private void encode() {
             Channel c = media;
             if (c == null) { // Lost just now. The rest of this packet has nowhere to go.
@@ -1193,10 +1215,13 @@ class Bt {
                 length = 13;
                 return;
             }
+            int fits = Math.min(1017, c.mtu);
+            // With small packets there would be more of them than Phone can keep an eye on.
+            while (frames == 0 && pool > least && length + (deaf || soon ? few : 1) * Sbc.length(pool) > fits) pool--;
             if (frames == 0) even = pool; // One quality for a whole packet
             length += sbc.encode(block, even, out, length);
             // 1017 bytes fill the largest radio packet.
-            if (++frames < 15 && length + Sbc.length(even) <= Math.min(1017, c.mtu)) return;
+            if (++frames < 15 && length + Sbc.length(even) <= fits) return;
             byte[] head = join(0x80, 0x60, sequence >> 8, sequence, time >> 24, time >> 16, time >> 8, time, 0, 0, 0, 1, frames);
             sequence++;
             time += frames * Sbc.FRAME;
@@ -1207,20 +1232,29 @@ class Bt {
                 } else if (queue.size() > 12) {
                     // The radio cannot keep up: skip this one, and send a little less from now on.
                     dropped++;
-                    if (Ws.now() - eased > 250) {
-                        eased = Ws.now();
-                        pool = Math.max(Math.min(most, Math.max(24, least)), pool - 6);
-                    }
+                    ease(24);
                 } else {
                     packet(this, c.there, Arrays.copyOf(out, length));
                     int playing = 0;
                     for (Sink s : sinks) if (s.streaming) playing++;
-                    if (playing > 2) pool = Math.max(least, Math.min(pool, 35));
-                    else if (sequence % 500 == 0) pool = Math.min(most, pool + 4);
+                    int top = playing > 2 ? Math.max(least, Math.min(most, 35)) : most;
+                    pool = Math.min(top, sequence % 500 == 0 && !(deaf && Ws.now() - eased < 30000) ? pool + 4 : pool);
                 }
             }
             frames = 0;
             length = 13;
+        }
+
+        /** Notes how long an answer took. */
+        final void told(double ms) {
+            answered = Math.max(answered, ms);
+        }
+
+        /** Sends a little less from now on. */
+        final void ease(int to) {
+            if (Ws.now() - eased < 250) return;
+            eased = Ws.now();
+            pool = Math.max(Math.min(pool, Math.max(to, least)), pool - 6);
         }
 
         private void rest(double ms) {
@@ -1282,7 +1316,7 @@ class Bt {
         return s.toString();
     }
 
-    private static byte[] bytes(String hex) {
+    static byte[] bytes(String hex) {
         byte[] b = new byte[hex.length() / 2];
         for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
         return b;

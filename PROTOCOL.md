@@ -72,8 +72,39 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   others first, lets Bluetooth come on, and has Android connect that speaker (`Own.java`, with the hidden
   `BluetoothA2dp.connect()`). Channels that are open survive that. Android keeps what the speakers
   answer to itself from then on, so nothing can be stopped, started, connected or woken up, only played to.
-- Unison remembers such a speaker. The next time it connects it before Bluetooth goes off, which shows that it is there,
-  and makes it the one that Android itself goes back to when Bluetooth comes on, instead of one that Unison plays to.
+- So Unison first looks around with Bluetooth still on. It has Android connect every paired speaker, one after the other.
+  One that is switched off takes the radio five seconds, which would be missing once others play, so it is left out.
+  Then it asks each speaker for a channel that does not exist (PSM 0x1001). One that lists Enhanced Retransmission Mode
+  says no within milliseconds. For one with only basic mode Android says nothing at all, so 2.5 s of silence means that
+  it needs Android. If nothing else plays then, or another speaker needs Android too, Unison tries it all the same.
+- Android then lets go of the other speakers, hands-free included, or it would go back to one of them when Bluetooth
+  comes on. While it is busy with another speaker it can lose the request for the right one and wait 30 seconds for
+  nothing, so Unison cancels one that takes 10 seconds and asks again.
+- Android forgets a PSM when the last app socket on it closes, even if its own music service uses the number again by
+  then. That service could then not connect to any speaker until Bluetooth restarts. So before Bluetooth comes on, Unison
+  listens on both PSMs, which keeps them taken, and only lets go once Bluetooth is off again.
+- While both play, Android also keeps to itself when a channel is full or free again. An app that ever fills one (200
+  packets, about four seconds) could never send on it again. It would not even notice, because Android goes on taking
+  its packets, so that speaker would just stay silent until all of them connect again. So Unison counts. It keeps asking
+  for the missing channel (PSM 0x1001). Android sends the question ahead of waiting music, but only once the radio has
+  room, and then the next packet of music follows. So each refusal means that at least one packet left, and no more than
+  60 may be unaccounted for. To have a question for each packet, Unison makes the packets larger the longer the answers
+  take, up to 40 ms of music, which lowers the quality a little. (A radio with room for only two packets that tells more
+  than 10 ms late that it has room again could let two questions pass for one packet. One with room for a single packet
+  lets several pass, so there the count does not help.)
+- A speaker that takes longer than about 32 ms to refuse is too slow for that. Only then, refusals that come as fast as
+  usual on average count as proof that nothing waits. A radio that is just a little too slow can hide behind those.
+- If the doubts last, the music stops until nothing can wait any more, and Unison measures again what is usual. It does
+  the same first when a speaker seems slow at the start, because that may just be a busy radio. If the first refusals
+  after the music stopped were just as fast, nothing had waited: the radio is busy but keeps up. Then Unison goes by the
+  average as well, or the music would stop again and again.
+- Unison starts to count before Android asks whether to turn Bluetooth on, because whatever waits in Android's queue when
+  Bluetooth comes on counts too.
+- After 30 seconds without a refusal Unison gives the speaker up as lost. One that never sent any, not even at the
+  start, plays without this limit.
+- Android's own screens (SettingsLib) connect a paired speaker whose services they hear about within 35 seconds after it
+  got a link, although Unison already plays to it. That happens when Bluetooth comes on. Unison tries to cancel the music
+  part as soon as Android announces it, which is usually while it still looks up the speaker's services.
 - Otherwise Unison lets go of the channels as soon as Bluetooth starts turning on.
 
 **A USB adapter** (`Usb.java`). Unison moves HCI packets over Android's USB host API, with no root, and does pairing,

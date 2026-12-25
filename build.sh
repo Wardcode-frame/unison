@@ -37,7 +37,7 @@ java -XX:TieredStopAtLevel=1 -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --r
 unzip -q build/small.zip -d build/dex
 # Android 11 and later refuse to install an app whose resource table is compressed.
 (cd build/dex && zip -q -0 -X ../packed.zip resources.arsc && zip -q -r -9 -X -D ../packed.zip . -x resources.arsc)
-"$tools/zipalign" -f 4 build/packed.zip build/aligned.apk
+"$tools/zipalign" -f -z 4 build/packed.zip build/aligned.apk
 
 if [ -z "${KEYSTORE:-}" ]; then
   KEYSTORE=${TMPDIR:-/tmp}/unison-debug.jks KEY_PASS=unison

@@ -63,11 +63,17 @@ public final class Session extends Service {
     boolean joining, failed;
     /** That speaker, and the same while Bluetooth is not on yet. */
     private String solo, next;
-    Own own;
+    volatile Own own;
+    /** Why it did not start, for the user, or null. */
+    String hint;
     /** The paired speakers, noted before Bluetooth goes off and they can no longer be listed. */
     private String speakers;
+    /** Whether it is not certain that only Android can play to {@link #solo}. */
+    private boolean guess;
     /** Whether to press play once a speaker is there, because the music app was playing. */
     private boolean resume;
+    /** What {@link #replay} is about to do, or null. It outlasts this session. */
+    private Runnable replays;
     /** Whether Android keeps the radio awake for Unison, and no {@link Phone} is there yet to end that. */
     private boolean held;
     /** How many still have to let go of the radio, and whether to start when they have. */
@@ -159,6 +165,11 @@ public final class Session extends Service {
             adapter();
             watch();
             log();
+            if (bt != null && bt.deaf && own != null && !joining) {
+                boolean there = own.state(solo) == BluetoothProfile.STATE_CONNECTED;
+                if (there == failed) Log.add("Android's speaker: " + there);
+                failed = !there;
+            }
         }
         changed();
         main.postDelayed(this::tick, 1000);
@@ -320,7 +331,9 @@ public final class Session extends Service {
     /** Plays to every paired speaker, which takes switching Android's own Bluetooth off. */
     void start() {
         if (greeting) return;
-        boolean music = resume || hearing();
+        boolean music = resume || hearing() || replays != null;
+        main.removeCallbacks(replays);
+        replays = null;
         if (bt instanceof Phone) normal();
         else cancel();
         resume = music;
@@ -340,7 +353,7 @@ public final class Session extends Service {
             return;
         }
         Boolean awake = Phone.awake(radio, true);
-        Log.add("Several speakers: " + speakers.split("\n").length + " paired, radio stays awake: " + awake);
+        Log.add("Several speakers: " + speakers.split("\n").length + " paired, awake: " + awake);
         if (awake == null) {
             unable();
         } else if (!awake) {
@@ -350,9 +363,7 @@ public final class Session extends Service {
             changed();
         } else {
             held = true;
-            List<String> known = new ArrayList<>();
-            for (String line : speakers.split("\n")) if (kept("plain").contains(line.split(" ")[0])) known.add(line.split(" ")[0]);
-            greet(known);
+            greet();
         }
     }
 
@@ -362,72 +373,119 @@ public final class Session extends Service {
     }
 
     /**
-     * Looks for a speaker that only Android can play to, while its Bluetooth is still on. Being connected last also
-     * makes it the one that Android comes back to by itself, which leaves the others alone.
+     * Finds out who is there, and which of them only Android can play to, while its Bluetooth is still on. Calling a
+     * speaker that is switched off takes the radio five seconds, which would be missing once the others play.
      */
-    private void greet(List<String> known) {
-        if (known.isEmpty() || solo != null) {
-            asking = OFF;
-            changed();
-            return;
-        }
-        String address = known.remove(0);
-        own = new Own(this, radio(this), address, 6000, ok -> {
-            if (ok) solo = address;
-            greet(known);
+    private void greet() {
+        BluetoothAdapter radio = radio(this);
+        Set<String> played = kept("played"), known = kept("plain");
+        List<String> all = new ArrayList<>();
+        for (String line : speakers.split("\n")) all.add(line.split(" ")[0]);
+        // Android comes back to the one it connected to last.
+        all.sort(Comparator.comparing(known::contains));
+        own = new Own(this, radio, all, all.size() * 6000 + 3000, true, this::ours, probe -> {
+            Map<String, Boolean> there = probe.answers;
+            List<String> maybe = new ArrayList<>(all);
+            maybe.removeIf(address -> Boolean.FALSE.equals(there.get(address)));
+            if (maybe.size() < 2 || !radio.isEnabled()) {
+                String names = found();
+                cancel();
+                say((names.isEmpty() ? "None of your speakers" : "Only " + names) + " answered. Turn on the others, disconnect them from other phones, and try again.");
+                return;
+            }
+            Server.thread("kinds", () -> {
+                Map<String, Integer> plain = new HashMap<>();
+                for (String address : maybe) {
+                    if (own != probe) return;
+                    int likely = known.contains(address) ? 1 : 0;
+                    if (there.containsKey(address) && !played.contains(address) && Phone.plain(Own.device(radio, address))) likely += 2;
+                    if (likely > 0) plain.put(address, likely);
+                }
+                main.post(() -> {
+                    if (own != probe || !greeting) return;
+                    if (!radio.isEnabled()) {
+                        cancel();
+                        return;
+                    }
+                    if (!plain.isEmpty()) solo = Collections.max(plain.keySet(), Comparator.comparing(plain::get));
+                    guess = solo != null && plain.get(solo) < 3;
+                    // The one that Android played to last is also the one it comes back to by itself, so leave the others.
+                    for (String address : maybe) if (solo != null && !address.equals(solo)) probe.leave(address);
+                    asking = OFF;
+                    changed();
+                });
+            });
         });
+    }
+
+    /** The speakers that answered so far, for the user, or nothing. */
+    String found() {
+        String names = "";
+        if (greeting && own != null) for (String line : speakers.split("\n")) if (Boolean.TRUE.equals(own.answers.get(line.split(" ")[0]))) names += (names.isEmpty() ? "" : ", ") + line.split(" ", 3)[2];
+        return names;
     }
 
     /** Forgets whatever was about to happen. */
     void cancel() {
-        greeting = mixing = offered = joining = failed = again = resume = false;
+        boolean looked = greeting && own != null;
+        if (looked) own.restore();
+        boolean paused = looked && resume && own.cut, alone = looked && own.alone();
+        greeting = mixing = offered = joining = failed = again = resume = guess = false;
         asking = 0;
-        solo = next = null;
+        solo = next = hint = null;
         if (own != null) own.close();
         own = null;
         if (held) Phone.awake(radio(this), false);
         held = false;
+        if (paused) replay(alone);
         changed();
     }
 
     private void say(String what) {
-        android.widget.Toast.makeText(this, what, android.widget.Toast.LENGTH_LONG).show();
+        Log.add(what);
+        hint = what;
+        changed();
     }
 
     /** Bluetooth is being switched off, so play to the speakers through the phone's own radio. */
     void several() {
         dark = true;
         greeting = held = false;
+        // Or someone paused it since. But music apps also pause when Android lets go of a speaker.
+        resume &= hearing() || own != null && own.cut;
+        if (own != null) own.close();
         // One that is switched off takes ten seconds to give up on, so begin with those that worked before.
         String[] order = speakers.split("\n");
         Set<String> played = kept("played");
         Arrays.sort(order, Comparator.comparing(line -> !played.contains(line.split(" ")[0])));
         Phone[] made = new Phone[1];
         bt = made[0] = new Phone(this, radio(this), String.join("\n", order), () -> main.post(() -> {
-            if (bt != made[0]) return;
+            if (quitting || bt != made[0]) return;
             learn();
             outputs();
             for (Bt.Sink s : bt.sinks) {
                 // Music apps pause when Bluetooth goes off.
                 if (!resume || s.state != Bt.State.READY) continue;
                 resume = false;
-                // By then it shows whether the music did pause.
-                main.postDelayed(() -> {
-                    if (bt == made[0] && !hearing()) play();
-                }, 3500);
+                replay(false);
             }
         }));
         for (Bt.Sink s : bt.sinks) {
-            // It just answered, so there is no need to try what cannot work.
-            if (!Bt.hex(s.address).equals(solo)) continue;
-            s.picky = true;
-            s.problem = Phone.PICKY;
+            // There is no need to try what cannot work.
+            String address = Bt.hex(s.address);
+            s.picky = address.equals(solo);
+            s.absent = own != null && Boolean.FALSE.equals(own.answers.get(address));
+            s.problem = s.picky ? Phone.PICKY : s.absent ? Phone.ABSENT : null;
+            s.trusted = played.contains(address);
         }
         bt.pressed = this::pressed;
         if (back == null) {
             back = new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent i) {
+                    if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(i.getAction())) noisy();
+                    if (own != null) own.keep();
                     int state = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, 0);
+                    if (state == 0) return; // Only about a speaker
                     if (state == BluetoothAdapter.STATE_ON && next != null) {
                         next = null;
                         join();
@@ -444,7 +502,10 @@ public final class Session extends Service {
                     }
                 }
             };
-            registerReceiver(back, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+            IntentFilter f = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+            f.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+            f.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            registerReceiver(back, f);
         }
         bt.start();
         outputs();
@@ -461,7 +522,7 @@ public final class Session extends Service {
         Bt.Sink one = null;
         for (Bt.Sink s : bt.sinks) {
             String address = Bt.hex(s.address);
-            if (s.picky) plain.add(address);
+            if (s.picky && !s.hasty && !(guess && address.equals(solo))) plain.add(address);
             if (s.picky) played.remove(address);
             if (s.state == Bt.State.READY) plain.remove(address);
             if (s.state == Bt.State.READY) played.add(address);
@@ -471,7 +532,25 @@ public final class Session extends Service {
         if (!plain.equals(kept("plain")) || !played.equals(kept("played"))) {
             getSharedPreferences("unison", MODE_PRIVATE).edit().putStringSet("plain", plain).putStringSet("played", played).apply();
         }
-        if (one != null && !bt.deaf && !offered) mix(one);
+        if (one == null || bt.deaf || offered || busy()) return;
+        boolean any = false, other = false;
+        for (Bt.Sink s : bt.sinks) {
+            any |= s.state == Bt.State.READY;
+            other |= s.picky && s != one;
+        }
+        for (Bt.Sink s : bt.sinks) {
+            if (!s.picky || !s.hasty || any && !other) continue;
+            // Android can only play to one of them, or nobody else is there. So it is worth a longer try.
+            bt.connect(s);
+            return;
+        }
+        if (guess && (other || !any)) {
+            // Then it may have been the wrong one, so try it too.
+            guess = false;
+            bt.connect(one);
+        } else {
+            mix(one);
+        }
     }
 
     /** Whether a speaker may still turn out to be there. */
@@ -492,13 +571,14 @@ public final class Session extends Service {
         Bt b = bt;
         Server.thread("mix", () -> {
             boolean all = b.begin();
+            if (all) ((Phone) b).hold();
             main.post(() -> {
                 if (now != this || bt != b || !mixing) return;
                 if (all) {
                     asking = ON;
                     changed();
                 } else {
-                    Log.add("Not all speakers start");
+                    Log.add("Not all start");
                     calm();
                 }
             });
@@ -509,17 +589,19 @@ public final class Session extends Service {
     void calm() {
         mixing = false;
         asking = 0;
+        if (bt != null) bt.soon = false;
         outputs();
     }
 
     /** Android's Bluetooth is coming on. */
     private void mixed() {
-        Log.add("Android's own Bluetooth joins in");
+        Log.add("Android joins in");
         boolean any = false, music = resume || hearing();
         for (Bt.Sink s : bt.sinks) any |= s.state == Bt.State.READY && s.streaming;
         String one = solo;
         if (any) {
             bt.deaf = true; // First, or some would be stopped
+            Server.thread("follow", ((Phone) bt)::follow); // Whoever came back since
             calm();
             // None of these can connect any more.
             for (Bt.Sink s : bt.sinks) if (s.state != Bt.State.READY || !s.streaming) bt.remove(s);
@@ -538,20 +620,60 @@ public final class Session extends Service {
         joining = true;
         failed = false;
         if (own != null) own.close();
-        Own[] made = new Own[1];
-        own = made[0] = new Own(this, radio(this), solo, 45000, ok -> {
+        // Calling a speaker that is off holds up the music of the others.
+        own = new Own(this, radio(this), Collections.singleton(solo), bt == null ? 45000 : 30000, false, this::ours, keeper -> {
+            boolean ok = keeper.answers.containsValue(true);
+            if (bt == null) keeper.close();
             joining = false;
             failed = !ok;
-            Log.add("Android's speaker is connected: " + ok);
+            Log.add("Android's speaker: " + ok);
             changed();
             // Music apps may pause when Bluetooth goes off or comes on.
             main.postDelayed(() -> {
-                if (own != made[0]) return;
-                if (resume && !hearing()) play();
+                if (own != keeper) return;
+                if (resume && !hearing() && plays()) play();
                 resume = false;
             }, 3000);
         });
         changed();
+    }
+
+    /** The speakers that Unison plays to, so that Android has to stay away from them. */
+    private List<String> ours() {
+        List<String> all = new ArrayList<>();
+        if (bt != null) for (Bt.Sink s : bt.sinks) if (s.state == Bt.State.READY) all.add(Bt.hex(s.address));
+        return all;
+    }
+
+    /**
+     * Android's speaker went away and music apps pause, but the others are still there. Only presses play if the music
+     * was playing until then and stops at that very moment, or it would undo what someone did by hand.
+     */
+    private void noisy() {
+        double at = Ws.now();
+        Bt b = bt;
+        if (b == null || !b.deaf || at - heardAt > 300) return;
+        main.postDelayed(() -> {
+            if (now == this && bt == b && plays() && synced() && heardAt < at + 1000) play();
+        }, 1500);
+    }
+
+    /** Whether a Bluetooth speaker is there, Android's or our own, so that music would not come out of the phone. */
+    private boolean plays() {
+        boolean any = false;
+        for (Local l : locals.values()) any |= l.sink != null && l.on && l.ready();
+        for (AudioDeviceInfo d : getSystemService(AudioManager.class).getDevices(AudioManager.GET_DEVICES_OUTPUTS)) any |= rank(d.getType()) == 5;
+        return any;
+    }
+
+    /** Presses play unless the music goes on by itself. It takes a moment to show whether it did pause, or to connect. */
+    private void replay(boolean anywhere) {
+        Bt b = bt;
+        replays = () -> {
+            replays = null;
+            if ((now == this || now == null) && bt == b && !hearing() && (anywhere || plays())) play();
+        };
+        main.postDelayed(replays, 5000);
     }
 
     /** Presses play in the music app. */
@@ -576,7 +698,7 @@ public final class Session extends Service {
     /** Leaves the phone's Bluetooth to Android again. */
     void normal() {
         if (!(bt instanceof Phone)) return;
-        Log.add("Back to Android's own Bluetooth");
+        Log.add("Back to Android");
         cancel();
         leaving++;
         ((Phone) bt).left = () -> main.post(() -> {
@@ -776,6 +898,7 @@ public final class Session extends Service {
 
     /** Matches the players to the outputs that exist and are switched on. */
     void outputs() {
+        if (quitting) return; // Nobody would stop them
         if (server == null) return;
         Map<Integer, AudioDeviceInfo> found = new HashMap<>();
         Map<String, Boolean> names = new HashMap<>();
@@ -949,6 +1072,7 @@ public final class Session extends Service {
         quitting = true;
         if (now == this) now = null;
         main.removeCallbacksAndMessages(null);
+        if (replays != null) main.postDelayed(replays, 5000);
         AudioRecord r = record;
         record = null;
         if (r != null) {

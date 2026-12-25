@@ -18,13 +18,14 @@ Then open the file and tap **Install**. Android warns about any app from outside
 
 Open Unison, tap **Share music**, then play your music.
 
-**Several Bluetooth speakers from one phone:** pair them in the Bluetooth settings, as usual. In Unison, tap
-**Use my paired speakers** and allow what Android asks. Up to 4 speakers play at once. Android's own Bluetooth is off
+**Several Bluetooth speakers from one phone:** pair them in the Bluetooth settings, as usual, and turn them on. In Unison,
+tap **Use my paired speakers** and allow what Android asks. Up to 4 speakers play at once. Android's own Bluetooth is off
 meanwhile, so watches, earbuds and calls disconnect from it. Unison offers to turn it back on when you stop; if you
 stop from the notification, open Unison or the Bluetooth settings to do so.
 
 Some speakers, such as the JBL Clip 3, only work with Android's own Bluetooth. Unison notices, asks to turn Bluetooth back
-on, and lets one of them join the others by itself. The first time takes longest, because it has to find out.
+on, and lets one of them join the others by itself. Afterwards it asks to restart Bluetooth once. If you skip that and
+other speakers no longer connect, turn Bluetooth off and on.
 
 **The phone's speaker, a USB-C or wired output and one Bluetooth speaker** also mix freely, with Bluetooth left on.
 
