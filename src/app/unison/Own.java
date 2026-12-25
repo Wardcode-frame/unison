@@ -32,9 +32,9 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     private BluetoothProfile calls;
     /** Until when to wait for that before asking for the first speaker, or it would not be clear who had it already. */
     private double hold;
-    /** Whether this phone does not let apps end hands-free. */
-    private boolean denied;
-    /** The speakers that had only hands-free at the start. Apps cannot bring that back, so it stays. */
+    /** The speakers whose hands-free Android did not end when asked. */
+    private final Set<String> denied = new HashSet<>();
+    /** The speakers that may have had hands-free at the start. Apps can only bring that back along with the music. */
     private final Set<String> talking = new HashSet<>();
     /** The speakers whose hands-free part was ended once although nothing else was wrong. */
     private final Set<String> quiet = new HashSet<>();
@@ -74,7 +74,10 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
         }
         if (profile == BluetoothProfile.HEADSET) {
             calls = p;
-            if (once && tried.isEmpty()) for (String address : left) if (on(calls, address)) talking.add(address);
+            // If this comes late, some may have it only since they were asked for. Rather keep that than lose it.
+            Set<String> all = new HashSet<>(tried);
+            all.addAll(left);
+            if (once) for (String address : all) if (on(calls, address)) talking.add(address);
             keep();
             return;
         }
@@ -85,7 +88,9 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     }
 
     @Override public void onServiceDisconnected(int profile) {
-        if (profile == BluetoothProfile.A2DP) music = null;
+        if (profile != BluetoothProfile.A2DP) return;
+        music = null;
+        since = 0;
     }
 
     private void refuse() {
@@ -185,9 +190,9 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
         BluetoothDevice device = device(radio, address);
         if (music != null) ask("disconnect", device);
         // Or Android would come back to it for that, and then for the music too.
-        if (denied || talking.contains(address) && !had.contains(address) || !on(calls, address)) return;
+        if (denied.contains(address) || talking.contains(address) && !had.contains(address) || !on(calls, address)) return;
         Object answer = Phone.call(Phone.hidden(BluetoothHeadset.class, "disconnect", 1), calls, device);
-        denied = answer == null;
+        if (!Boolean.TRUE.equals(answer)) denied.add(address);
         Log.add("Asks Android to end hands-free with " + device.getName() + ": " + answer);
     }
 
