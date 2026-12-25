@@ -355,16 +355,17 @@ public final class Tests {
 
     /**
      * Plays a minute over a radio that holds so many packets, one after the other on the air. Each takes 4 ms, but
-     * {@code packet} ms from one second to another. Gives back how many packets were skipped in all, and since ten
+     * {@code packet} ms from one second to another, and {@code first} ms while it is measured. Unless it holds only one,
+     * the radio is a little late to tell that it has room again. Gives back how many packets were skipped in all, and since ten
      * seconds after that, the longest time without one in ms, and how many waited in Android's queue at most.
      */
-    static int[] radio(int answer, int jitter, int learnt, double packet, int from, int to, int buffers, int seed) {
+    static int[] radio(int answer, int jitter, int learnt, double first, double packet, int from, int to, int buffers, int seed) {
         Random random = new Random(seed);
         Count c = new Count();
-        double busy = from == 0 && to > 60 ? packet : 4;
+        int late = buffers > 1 ? 5 : 0;
         for (int i = 0; i < 24; i++) {
-            // It plays already, so some questions wait for the rest of a packet.
-            c.measure(learnt + random.nextInt(jitter + 1) + (random.nextDouble() < busy / 21 ? random.nextDouble() * busy : 0));
+            // It plays already, so some questions wait for the rest of a packet, or all if the radio cannot keep up.
+            c.measure(learnt + random.nextInt(jitter + 1) + (random.nextDouble() < first / 21 ? random.nextDouble() * first : 0));
         }
         c.settle();
         int sent = 0, held = 0, inside = 0, before = 0, room = c.begin(0), asked = 0, answered = -1, last = 0;
@@ -382,6 +383,10 @@ public final class Tests {
                     if (now > to * 1000 + 10000) after++;
                 }
             }
+            if (now % 500 == 0 && sent < room) { // What keeps the link awake counts too
+                sent++;
+                inside++;
+            }
             if (now == asked) {
                 round = c.busy ? now - start : 0;
                 start = now;
@@ -392,12 +397,12 @@ public final class Tests {
             if (waits && inRadio.size() < buffers) {
                 waits = false;
                 air = Math.max(air, now) + 1;
-                inRadio.add(air);
+                inRadio.add(air + late);
                 answered = (int) Math.ceil(air) + answer + random.nextInt(jitter + 1);
             }
             for (; !waits && inside > 0 && inRadio.size() < buffers; inside--) {
                 air = Math.max(air, now) + (now >= from * 1000 && now < to * 1000 ? packet : 4);
-                inRadio.add(air);
+                inRadio.add(air + late);
             }
             if (now == answered) {
                 room = c.answer(now - start, round, before, room);
@@ -423,19 +428,27 @@ public final class Tests {
                 for (int jitter : new int[] {0, 8, 16, 30}) {
                     String what = answer + " + " + jitter + " ms, " + seed + ": ";
                     for (int packet : new int[] {4, 15}) {
-                        int[] r = radio(answer, jitter, answer, packet, 0, 99, buffers, seed);
-                        check(r[0] == 0, "a good radio plays on: " + what + packet + " ms, " + Arrays.toString(r));
+                        boolean slow = answer + jitter / 2 + packet / 3 > 24;
+                        int[] r = radio(answer, jitter, answer, packet, packet, 0, slow ? 0 : 99, buffers, seed);
+                        check(slow ? r[1] == 0 && r[2] < 5000 : r[0] == 0, "a good radio plays on, but one that seems slow only "
+                            + "after a pause to make sure: " + what + packet + " ms, " + Arrays.toString(r));
                     }
                     if (answer + jitter / 2 > 28) continue; // Too slow to be sure
-                    for (int packet : new int[] {22, 25, 30, 40, 60, 200}) {
-                        int[] r = radio(answer, jitter, answer, packet, 10, 40, buffers, seed);
-                        check(r[3] < 100, "Android's queue never fills up: " + what + packet + " ms, " + Arrays.toString(r));
-                        check(r[1] == 0, "it plays on when the radio is good again: " + what + packet + " ms, " + Arrays.toString(r));
+                    for (int packet : new int[] {22, 25, 30, 36, 40, 60, 200}) {
+                        for (int first : new int[] {4, packet}) {
+                            int[] r = radio(answer, jitter, answer, first, packet, 10, 40, buffers, seed);
+                            check(r[3] < 100, "Android's queue never fills up: " + what + packet + " ms, " + Arrays.toString(r));
+                            check(r[1] == 0, "it plays on when the radio is good again: " + what + packet + " ms, " + Arrays.toString(r));
+                        }
+                        int[] r = radio(answer, jitter, answer, packet, packet, 0, 99, buffers, seed);
+                        check(r[3] < 100, "nor if it is bad all the time: " + what + packet + " ms, " + Arrays.toString(r));
                     }
                 }
             }
-            int[] r = radio(40, 4, 10, 4, 0, 99, buffers, seed);
+            int[] r = radio(40, 4, 10, 4, 4, 0, 99, buffers, seed);
             check(r[2] < 5000 && r[0] < 150, "a speaker that became slower pauses once: " + Arrays.toString(r));
+            r = radio(18, 0, 40, 4, 40, 10, 40, buffers, seed);
+            check(r[3] < 100, "one that only seemed slow is counted: " + Arrays.toString(r));
         }
     }
 

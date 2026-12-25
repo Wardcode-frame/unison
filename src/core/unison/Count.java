@@ -6,15 +6,14 @@ package unison;
  * packets are large enough that there is a question for each, the count alone proves that they left.
  *
  * <p>Some speakers answer too slowly for that. Only for them, answers that come as fast as usual on average mean that
- * nothing waits. That is a guess, because a radio that is a little too slow can hide behind a slow answer.
+ * nothing waits. That is a guess, because a radio that is a little too slow can hide behind a slow answer. So it has to
+ * know for sure what is usual, from a time when nothing waited.
  */
 public final class Count {
     /** So many packets may be unaccounted for. */
     private static final int MOST = 60;
     /** So many may wait when it begins. */
     private static final int BEGIN = 25;
-    /** From which time on a speaker is too slow to count each packet, in ms. The largest one lasts 40 ms. */
-    private static final int SLOW = 36;
     /** The time between an answer and the next question, until it is measured. */
     private static final int BREAK = 5;
     /** Up to which packet all are gone, and how many were sent when it was last told. */
@@ -23,20 +22,24 @@ public final class Count {
     public int doubts;
     /** How long an answer takes if nothing waits, or 0 if that is not known yet. */
     public double usual;
+    /** How many frames fit into a packet. */
+    public int most = 15;
     /** Whether to ask without a break. */
     public boolean busy;
     /** How far an answer is from the usual on average, how long the last ones took, and how long each round takes. */
     private double spread, recent, cycle;
     private double sum, off;
     private int measured, asked;
+    /** Whether nothing waited for sure when the usual time was measured. */
+    private boolean proven;
 
     /** Begins after so many packets, and gives back how many are allowed for now. */
     public int begin(int sent) {
         sure = sent - BEGIN;
-        return sure + MOST;
+        return rests() ? sent : sure + MOST;
     }
 
-    /** Takes an answer from a time when nothing waits. They count from {@link #settle} on. */
+    /** Takes an answer from a time when nothing should wait. They count from {@link #settle} on. */
     public void measure(double took) {
         if (measured > 0) {
             double mean = sum / measured;
@@ -67,13 +70,17 @@ public final class Count {
         asked = 0;
     }
 
+    /** Whether the largest packet is over before there can be a question for it. */
     private boolean slow() {
-        return usual > SLOW;
+        return usual > most * Sbc.FRAME / 48. - 8;
     }
 
-    /** Doubts for so long may just mean that it became slower. Then stop until nothing can wait any more, and see. */
+    /**
+     * Doubts for so long may just mean that it became slower, and what seems slow may just have been a busy radio. Then
+     * stop until nothing can wait any more, and see.
+     */
     private boolean rests() {
-        return doubts > (slow() ? 20 : 100);
+        return slow() && !proven || doubts > (slow() ? 20 : 100);
     }
 
     /**
@@ -89,7 +96,8 @@ public final class Count {
             restart(-6); // The radio itself still holds some after the last one left Android
         } else if (rests() || usual == 0) {
             measure(took);
-            if (measured > 15) {
+            if (measured > 23) {
+                proven = sure == before;
                 settle();
                 doubts = asked = 0;
             }
@@ -98,11 +106,10 @@ public final class Count {
         // The first one after a break may have been lucky.
         if (busy && usual > 0) recent += (Math.min(took, usual + 40 + 4 * spread) - recent) / Math.min(++asked, 10);
         else asked = 0;
-        if (slow() && asked > 3 && recent < usual + 6 + spread / 4) {
+        if (slow() && proven && asked > 3 && recent < usual + 6 + spread / 4) {
             sure = before;
             doubts = 0;
-            // What it took with nothing waiting may well come back, so forget that slowly.
-            usual = Math.max(SLOW + .1, usual + (recent - usual) * (recent < usual ? .01 : .05));
+            usual += (recent - usual) * .05;
             spread += (Math.min(Math.abs(took - usual), 3 * spread + 5) - spread) * .05;
         } else {
             sure = Math.min(before, sure + 1);
@@ -125,9 +132,9 @@ public final class Count {
 
     /** How many frames of 2.7 ms each packet should have at least, so that there are not more packets than questions. */
     public int frames() {
-        if (slow()) return 11;
+        if (slow()) return Math.min(most, 11);
         int left = all - sure;
         int n = (int) Math.ceil(cycle * 48 / Sbc.FRAME) + (left > 45 ? 2 : left > 30 ? 1 : 0);
-        return Math.max(8, Math.min(15, n));
+        return Math.max(8, Math.min(most, n));
     }
 }

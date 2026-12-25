@@ -520,7 +520,7 @@ final class Phone extends Bt {
             Server.thread("ping", () -> {
                 double answered = 0, last = 0;
                 int late = 0, missed = 0;
-                boolean begun = false;
+                boolean begun = false, ever = count.usual > 0;
                 while (!closed) {
                     if (!deaf) {
                         pause(() -> closed || deaf, 1000);
@@ -528,10 +528,11 @@ final class Phone extends Bt {
                     }
                     int before = sent;
                     if (answered == 0) answered = Ws.now();
-                    // One that did not answer three times more cannot be watched, so it plays without a limit.
-                    boolean free = count.usual == 0 && missed > 2;
+                    // One that never answered, not even three times more, cannot be watched. So it plays without a limit.
+                    boolean free = !ever && missed > 2;
                     if (free || !begun) {
                         begun = !free;
+                        count.most = s.largest();
                         int most = count.begin(before);
                         allow(free ? FREE : most);
                     }
@@ -550,6 +551,7 @@ final class Phone extends Bt {
                         }
                     } else {
                         free = false;
+                        ever = true;
                         answered = Ws.now();
                         allow(count.answer(t, round, before, room));
                     }

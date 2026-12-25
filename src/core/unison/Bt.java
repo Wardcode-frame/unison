@@ -1197,6 +1197,12 @@ class Bt {
             }
         }
 
+        /** How many frames fit into a packet at the lowest quality. */
+        final int largest() {
+            Channel c = media;
+            return c == null ? 15 : Math.max(1, Math.min(15, (Math.min(1017, c.mtu) - 13) / Sbc.length(least)));
+        }
+
         private void encode() {
             Channel c = media;
             if (c == null) { // Lost just now. The rest of this packet has nowhere to go.
