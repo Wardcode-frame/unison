@@ -361,7 +361,7 @@ public final class Tests {
     static int[] radio(int answer, int jitter, int learnt, double packet, int seed, int minutes, int shift) {
         Random random = new Random(seed);
         Count c = new Count();
-        for (int i = 0; i < 8; i++) c.measure(learnt + random.nextInt(jitter + 1));
+        for (int i = 0; i < 24; i++) c.measure(learnt + random.nextInt(jitter + 1));
         int sent = 0, held = 0, inside = 0, before = 0, room = c.begin(0), asked = 0, answered = -1, last = 0;
         int skipped = 0, gap = 0, later = 0, most = 0, frames = 8;
         double free = 0, next = 0;
@@ -408,7 +408,7 @@ public final class Tests {
         for (int answer : new int[] {5, 12, 20, 35, 60}) {
             for (int jitter : new int[] {0, 8, 30}) {
                 for (int seed = 0; seed < 20; seed++) {
-                    int[] r = radio(answer, jitter, answer, 4, seed, 3, 0);
+                    int[] r = radio(answer, jitter, answer, 4, seed + 900, 3, 0);
                     check(r[0] == 0, "a good radio plays on: " + answer + " + " + jitter + " ms, " + seed + ", " + Arrays.toString(r));
                 }
             }

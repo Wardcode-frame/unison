@@ -508,13 +508,14 @@ final class Phone extends Bt {
             }
             // One with only the plain mode never answers this. A single miss may just be a bad moment.
             Count count = new Count();
-            for (int i = 0, n = 0; !closed && n < 8 && i - n < (n > 0 ? 4 : 2); i++) {
+            for (int i = 0, n = 0; !closed && n < 24 && i - n < (n > 0 ? 4 : 2); i++) {
                 double t = ping(device, 2500);
-                note(s, "refuses after " + Math.round(t));
+                if (n < 2 || t < FAST) note(s, "refuses after " + Math.round(t));
                 if (t < FAST) continue;
                 n++;
                 count.measure(t);
             }
+            note(s, "usually " + Math.round(count.usual));
             Server.thread("ping", () -> {
                 double answered = 0;
                 int late = 0, missed = 0;

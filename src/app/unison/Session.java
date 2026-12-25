@@ -449,7 +449,7 @@ public final class Session extends Service {
         Arrays.sort(order, Comparator.comparing(line -> !played.contains(line.split(" ")[0])));
         Phone[] made = new Phone[1];
         bt = made[0] = new Phone(this, radio(this), String.join("\n", order), () -> main.post(() -> {
-            if (bt != made[0]) return;
+            if (quitting || bt != made[0]) return;
             learn();
             outputs();
             for (Bt.Sink s : bt.sinks) {
@@ -877,6 +877,7 @@ public final class Session extends Service {
 
     /** Matches the players to the outputs that exist and are switched on. */
     void outputs() {
+        if (quitting) return; // Nobody would stop them
         if (server == null) return;
         Map<Integer, AudioDeviceInfo> found = new HashMap<>();
         Map<String, Boolean> names = new HashMap<>();

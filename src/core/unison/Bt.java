@@ -933,7 +933,7 @@ class Bt {
             } else if (what == 7 && s.starting) {
                 s.starting = false;
                 s.plays(type == 2);
-                if (s.streaming) s.asks = Integer.MIN_VALUE; // It plays, so from now on be patient
+                if (s.streaming) s.asks = -200; // It plays, so from now on be patient, for five minutes
             }
             return;
         }

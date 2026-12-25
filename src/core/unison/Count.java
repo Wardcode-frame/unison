@@ -10,7 +10,7 @@ public final class Count {
     /** So many packets may be unaccounted for. */
     public static final int MOST = 60;
     /** So many may wait when it begins. More would have shown before, and it takes a moment to learn. */
-    private static final int BEGIN = 40;
+    private static final int BEGIN = 25;
     /** Up to which packet all are gone. */
     public int sure;
     /** How many answers in a row came while the music had to wait for them. */
