@@ -462,6 +462,8 @@ public final class Tests {
                 r = radio(24, 4, 24, 4, packet, 0, 99, buffers, seed);
                 check(r[4] < 2, "a busy radio that keeps up pauses only once: " + packet + " ms, " + Arrays.toString(r));
             }
+            r = radio(16, 2, 16, 20, 20, 0, 99, buffers, seed);
+            check(r[4] < 2, "nor does one that only just keeps up: " + Arrays.toString(r));
             r = radio(12, 8, 12, 50, 50, 0, 99, buffers, 190, seed);
             check(r[3] <= 200, "even a nearly full queue does not overflow: " + Arrays.toString(r));
         }

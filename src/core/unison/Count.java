@@ -109,7 +109,8 @@ public final class Count {
                 double loaded = cycle - BREAK;
                 settle();
                 // If answers were as fast right after the music stopped, nothing had waited, and those before were fine.
-                tight = proven && doubts > 0 && early < usual + 2 && loaded < usual + 16;
+                // They can only have waited for one packet then, and none takes over 21 ms if the radio keeps up.
+                tight = proven && doubts > 0 && early < usual + 4 && loaded < usual + 22;
                 if (tight) usual = Math.max(usual, loaded);
                 doubts = asked = 0;
             }
