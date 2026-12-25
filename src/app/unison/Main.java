@@ -482,7 +482,7 @@ public final class Main extends Activity {
                         14, R.color.dim, false);
                 if (s.bt.deaf) button(c, "Connect all speakers again", false, v -> several());
                 button(c, "Back to normal Bluetooth", false, v -> {
-                    boolean deaf = s.bt.deaf;
+                    boolean deaf = s.bt != null && s.bt.deaf;
                     s.normal();
                     if (deaf) restart();
                     else if (radio().isEnabled()) redraw();

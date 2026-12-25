@@ -520,7 +520,7 @@ public final class Session extends Service {
         Bt.Sink one = null;
         for (Bt.Sink s : bt.sinks) {
             String address = Bt.hex(s.address);
-            if (s.picky && !(guess && address.equals(solo))) plain.add(address);
+            if (s.picky && !s.hasty && !(guess && address.equals(solo))) plain.add(address);
             if (s.picky) played.remove(address);
             if (s.state == Bt.State.READY) plain.remove(address);
             if (s.state == Bt.State.READY) played.add(address);
