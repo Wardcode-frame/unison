@@ -13,6 +13,7 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     private final Consumer<Own> then;
     /** The speakers it is still about. Android only looks for the first, because some phones allow just one at a time. */
     private final List<String> left;
+    private final Collection<String> all;
     /** When it was asked for that one last, and how often. */
     private double asked;
     private int times;
@@ -56,7 +57,8 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
         this.then = then;
         this.once = once;
         this.others = others;
-        left = new ArrayList<>(speakers);
+        all = speakers;
+        left = new ArrayList<>(all);
         end = Ws.now() + limit;
         if (!radio.getProfileProxy(c.getApplicationContext(), this, BluetoothProfile.A2DP)) refuse();
         if (radio.getProfileProxy(c.getApplicationContext(), this, BluetoothProfile.HEADSET)) hold = Ws.now() + 3000;
@@ -75,8 +77,6 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
         if (profile == BluetoothProfile.HEADSET) {
             calls = p;
             // If this comes late, some may have it only since they were asked for. Rather keep that than lose it.
-            Set<String> all = new HashSet<>(tried);
-            all.addAll(left);
             if (once) for (String address : all) if (on(calls, address)) talking.add(address);
             keep();
             return;
