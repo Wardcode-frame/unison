@@ -82,16 +82,17 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   then. That service could then not connect to any speaker until Bluetooth restarts. So before Bluetooth comes on, Unison
   listens on both PSMs, which keeps them taken, and only lets go once Bluetooth is off again.
 - While both play, Android also keeps to itself when a channel is full or free again. An app that ever fills one (200
-  packets, about four seconds) could never send on it again, and that speaker would stay silent. So Unison counts. It
-  keeps asking for the missing channel (PSM 0x1001). Android sends the question ahead of waiting music, but only once
-  the radio has room, and then the next packet of music follows. So each refusal means that at least one packet left,
-  and no more than 60 may be unaccounted for. Once 20 are, it asks without a break. If the refusals then come as fast
-  as usual on average, none waits, because the radio would be full of music otherwise. In doubt the music goes on with
-  one packet for each refusal, and if that lasts, it stops until none can wait any more and measures again what is usual.
-- That can still be wrong if a speaker answers slowly and the radio is only just too slow. A full channel shows, because
-  Android takes no more packets for it. After three seconds of that Unison ends the link and offers to connect again.
+  packets, about four seconds) could never send on it again. It would not even notice, because Android goes on taking
+  its packets, so that speaker would just stay silent until all of them connect again. So Unison counts. It keeps asking
+  for the missing channel (PSM 0x1001). Android sends the question ahead of waiting music, but only once the radio has
+  room, and then the next packet of music follows. So each refusal means that at least one packet left, and no more than
+  60 may be unaccounted for. To have a question for each packet, Unison makes the packets larger the longer the answers
+  take, up to 40 ms of music, which lowers the quality a little.
+- A speaker that takes longer than about 36 ms to refuse is too slow for that. Only then, refusals that come as fast as
+  usual on average count as proof that nothing waits. A radio that is just a little too slow can hide behind those.
+- If the doubts last, the music stops until nothing can wait any more, and Unison measures again what is usual.
 - After 30 seconds without a refusal Unison gives the speaker up as lost. One that never sent any, not even at the
-  start, plays without this limit. Small packets would be too many to count, so the quality is a little lower then.
+  start, plays without this limit.
 - Android's own screens (SettingsLib) connect a paired speaker whose services they hear about within 35 seconds after it
   got a link, although Unison already plays to it. That happens when Bluetooth comes on. Unison tries to cancel the music
   part as soon as Android announces it, which is usually while it still looks up the speaker's services.

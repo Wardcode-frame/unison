@@ -383,8 +383,6 @@ final class Phone extends Bt {
         volatile boolean closed;
         /** How many music packets went out, and up to which number they may. */
         private volatile int sent, room = Integer.MAX_VALUE;
-        /** Since when the last music packet waits for Android to take it, or 0. */
-        private volatile double stuck;
         private boolean watched;
         /** Where the speaker answered. */
         private BluetoothSocket heard;
@@ -498,8 +496,8 @@ final class Phone extends Bt {
 
         /**
          * Finds out whether the speaker keeps up while {@link #deaf}. Android tells its own music service then that a
-         * channel is full or free again, so an app that ever fills one (200 packets) could never send on it again. If that
-         * happens all the same, the link ends, so that the user can connect again.
+         * channel is full or free again, so an app that ever fills one (200 packets) could never send on it again, and it
+         * would not notice: Android goes on taking its packets.
          */
         void watch() {
             synchronized (Phone.this) {
@@ -516,22 +514,17 @@ final class Phone extends Bt {
                 n++;
                 count.measure(t);
             }
+            count.settle();
             note(s, "usually " + Math.round(count.usual));
+            s.few = count.frames();
             Server.thread("ping", () -> {
-                double answered = 0;
+                double answered = 0, last = 0;
                 int late = 0, missed = 0;
                 boolean begun = false;
                 while (!closed) {
                     if (!deaf) {
                         pause(() -> closed || deaf, 1000);
                         continue;
-                    }
-                    // Nothing holds up a channel now except that it is full, and it stays so.
-                    double since = stuck; // The other thread changes it
-                    if (since > 0 && Ws.now() - since > 3000) {
-                        note(s, "stuck");
-                        close();
-                        break;
                     }
                     int before = sent;
                     if (answered == 0) answered = Ws.now();
@@ -542,11 +535,14 @@ final class Phone extends Bt {
                         int most = count.begin(before);
                         allow(free ? FREE : most);
                     }
+                    double now = Ws.now(), round = count.busy && last > 0 ? now - last : 0;
+                    last = now;
                     // A single one may just get lost, so ask again soon.
                     double t = ping(device, late > 0 ? 2000 : 700);
                     if (t < FAST) {
                         missed++;
                         count.missed();
+                        last = 0;
                         // A link that is gone ends by itself after 20 seconds. One that stays without a word is no use.
                         if (!free && Ws.now() - answered > 30000) {
                             note(s, "never answered");
@@ -555,7 +551,7 @@ final class Phone extends Bt {
                     } else {
                         free = false;
                         answered = Ws.now();
-                        allow(count.answer(t, before, room));
+                        allow(count.answer(t, round, before, room));
                     }
                     late = t < Math.max(50, count.usual * 2) && t >= FAST ? 0 : late + 1;
                     synchronized (Phone.this) {
@@ -563,12 +559,12 @@ final class Phone extends Bt {
                         s.usual = (int) count.usual;
                         if (count.doubts > 0) s.doubts++;
                         if (late > 1) s.ease(35);
-                        if (count.doubts > 10) s.ease(24);
                     }
                     count.sent(sent);
+                    s.few = count.frames();
                     if (free) pause(() -> closed, 3000);
                     else if (count.busy) pause(() -> closed, 3); // Android needs a moment to pass on the next packet
-                    else pause(() -> closed || sent - count.sure > 20, 1000);
+                    else pause(() -> closed || count.due(sent), 1000);
                 }
             });
         }
@@ -668,9 +664,7 @@ final class Phone extends Bt {
                         if (queue != s.queue && deaf && sent >= room) continue;
                         sent++; // All that leaves for this speaker counts
                     }
-                    if (queue == s.queue) stuck = Ws.now();
                     (remote != null ? remote : open.get(p[0])).getOutputStream().write(p, 1, p.length - 1);
-                    if (queue == s.queue) stuck = 0;
                     double took = Ws.now() - start;
                     if (queue != s.queue) continue;
                     synchronized (Phone.this) {

@@ -2,26 +2,32 @@ package unison;
 
 /**
  * Counts how many packets may still wait in a queue that nobody can look into. All it has to go by are questions that
- * overtake whatever waits, one at a time: at least one packet goes out for each that is answered. Answers that come as
- * fast as usual on average mean that nothing waits, because a question would have to wait for a packet as well then. The
- * more they differ anyway, the more an average may be off.
+ * overtake whatever waits, one at a time: at least one packet goes out for each that is answered. So as long as the
+ * packets are large enough that there is a question for each, the count alone proves that they left.
+ *
+ * <p>Some speakers answer too slowly for that. Only for them, answers that come as fast as usual on average mean that
+ * nothing waits. That is a guess, because a radio that is a little too slow can hide behind a slow answer.
  */
 public final class Count {
     /** So many packets may be unaccounted for. */
-    public static final int MOST = 60;
-    /** So many may wait when it begins. More would have shown before, and it takes a moment to learn. */
+    private static final int MOST = 60;
+    /** So many may wait when it begins. */
     private static final int BEGIN = 25;
-    /** Up to which packet all are gone. */
-    public int sure;
+    /** From which time on a speaker is too slow to count each packet, in ms. The largest one lasts 40 ms. */
+    private static final int SLOW = 36;
+    /** The time between an answer and the next question, until it is measured. */
+    private static final int BREAK = 5;
+    /** Up to which packet all are gone, and how many were sent when it was last told. */
+    private int sure, all;
     /** How many answers in a row came while the music had to wait for them. */
     public int doubts;
     /** How long an answer takes if nothing waits, or 0 if that is not known yet. */
     public double usual;
     /** Whether to ask without a break. */
     public boolean busy;
-    /** How far an answer is from that on average. */
-    private double spread;
-    private double sum, recent;
+    /** How far an answer is from the usual on average, how long the last ones took, and how long each round takes. */
+    private double spread, recent, cycle;
+    private double sum, off;
     private int measured, asked;
 
     /** Begins after so many packets, and gives back how many are allowed for now. */
@@ -30,13 +36,30 @@ public final class Count {
         return sure + MOST;
     }
 
-    /** Takes an answer from a time when nothing waits. */
+    /** Takes an answer from a time when nothing waits. They count from {@link #settle} on. */
     public void measure(double took) {
-        if (took * 4 + 40 < usual) sum = measured = 0; // The ones before came from a link that was asleep
-        if (measured > 0) took = Math.min(took, usual * 3 + 40);
-        if (measured > 0) spread += (Math.abs(took - usual) - spread) / measured;
-        sum += took;
-        usual = sum / ++measured;
+        if (measured > 0) {
+            double mean = sum / measured;
+            took = Math.min(took, mean * 3 + 40);
+            if (took * 4 + 40 < mean) restart(0); // The ones before came from a link that was asleep
+            else off += Math.abs(took - mean);
+        }
+        if (measured >= 0) sum += took;
+        measured++;
+    }
+
+    public void settle() {
+        if (measured > 0) {
+            usual = sum / measured;
+            spread = off / measured;
+            cycle = usual + BREAK;
+        }
+        restart(0);
+    }
+
+    private void restart(int from) {
+        sum = off = 0;
+        measured = from;
     }
 
     /** Takes no answer. */
@@ -44,40 +67,67 @@ public final class Count {
         asked = 0;
     }
 
+    private boolean slow() {
+        return usual > SLOW;
+    }
+
+    /** Doubts for so long may just mean that it became slower. Then stop until nothing can wait any more, and see. */
+    private boolean rests() {
+        return doubts > (slow() ? 20 : 100);
+    }
+
     /**
      * Takes an answer.
      *
+     * @param round  how long it was from the question before to this one, or 0 if there was a break
      * @param before how many packets were sent when the question was
      * @param room   how many were allowed then
      * @return how many are allowed now
      */
-    public int answer(double took, int before, int room) {
-        // Doubts for so long may just mean that it became slower. Stop until nothing can wait any more, and see.
-        boolean rests = doubts > 20;
-        if (rests && sure < before) {
-            sum = measured = 0;
-        } else if (rests || usual == 0) {
+    public int answer(double took, double round, int before, int room) {
+        if (rests() && sure < before) {
+            restart(-6); // The radio itself still holds some after the last one left Android
+        } else if (rests() || usual == 0) {
             measure(took);
-            if (measured > 5) doubts = asked = 0;
+            if (measured > 15) {
+                settle();
+                doubts = asked = 0;
+            }
         }
+        if (round > 0 && !rests()) cycle += (Math.min(round, 200) - cycle) * .05;
         // The first one after a break may have been lucky.
         if (busy && usual > 0) recent += (Math.min(took, usual + 40 + 4 * spread) - recent) / Math.min(++asked, 10);
         else asked = 0;
-        if (asked > 3 && recent < usual + Math.max(7, Math.min(10, 20 - usual)) + spread / 2) {
+        if (slow() && asked > 3 && recent < usual + 6 + spread / 4) {
             sure = before;
             doubts = 0;
             // What it took with nothing waiting may well come back, so forget that slowly.
-            usual += (recent - usual) * (recent < usual ? .01 : .05);
+            usual = Math.max(SLOW + .1, usual + (recent - usual) * (recent < usual ? .01 : .05));
             spread += (Math.min(Math.abs(took - usual), 3 * spread + 5) - spread) * .05;
         } else {
             sure = Math.min(before, sure + 1);
             if (before >= room) doubts++;
+            else if (!slow()) doubts = 0;
         }
-        return doubts > 20 ? room : sure + MOST;
+        return rests() ? room : sure + MOST;
+    }
+
+    /** Whether it is time to ask again, after so many packets. */
+    public boolean due(int sent) {
+        return rests() || sent - sure > (slow() ? 20 : 5);
     }
 
     /** Looks how many are sent by now. */
-    public void sent(int all) {
-        busy = doubts > 20 || all - sure > 20;
+    public void sent(int sent) {
+        all = sent;
+        busy = due(sent);
+    }
+
+    /** How many frames of 2.7 ms each packet should have at least, so that there are not more packets than questions. */
+    public int frames() {
+        if (slow()) return 11;
+        int left = all - sure;
+        int n = (int) Math.ceil(cycle * 48 / Sbc.FRAME) + (left > 45 ? 2 : left > 30 ? 1 : 0);
+        return Math.max(8, Math.min(15, n));
     }
 }

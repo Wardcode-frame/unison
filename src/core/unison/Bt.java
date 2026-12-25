@@ -1080,6 +1080,8 @@ class Bt {
         volatile int stuck;
         /** How long answers take in the middle, and how many of them came while the music had to wait for them. */
         int usual, doubts;
+        /** How many frames a packet should have at least while {@link #deaf}. */
+        volatile int few = 8;
 
         Sink(byte[] address, String name) {
             this.address = address;
@@ -1204,7 +1206,7 @@ class Bt {
             }
             int fits = Math.min(1017, c.mtu);
             // With small packets there would be more of them than Phone can keep an eye on.
-            while (frames == 0 && pool > least && length + (deaf ? 8 : 1) * Sbc.length(pool) > fits) pool--;
+            while (frames == 0 && pool > least && length + (deaf ? few : 1) * Sbc.length(pool) > fits) pool--;
             if (frames == 0) even = pool; // One quality for a whole packet
             length += sbc.encode(block, even, out, length);
             // 1017 bytes fill the largest radio packet.
