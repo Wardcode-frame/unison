@@ -100,16 +100,16 @@ public final class Count {
         rested = rests() ? rested + 1 : 0;
         if (rested == 1) early = 0;
         if (rested > 6 && rested < 27) early += Math.min(took, 200) / 20;
-        if (rests() && sure < before) {
+        if (rests() && sure < before - 2) { // What keeps the link awake still goes out
             restart(-6); // The radio itself still holds some after the last one left Android
         } else if (rests() || usual == 0) {
             measure(took);
             if (measured > 23) {
-                proven = sure == before;
+                proven = rests();
                 double loaded = cycle - BREAK;
                 settle();
                 // If answers were as fast right after the music stopped, nothing had waited, and those before were fine.
-                tight = proven && doubts > 0 && early < usual + 2 && loaded < usual + 12;
+                tight = proven && doubts > 0 && early < usual + 2 && loaded < usual + 16;
                 if (tight) usual = Math.max(usual, loaded);
                 doubts = asked = 0;
             }

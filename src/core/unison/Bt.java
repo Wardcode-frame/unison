@@ -1234,8 +1234,8 @@ class Bt {
                     packet(this, c.there, Arrays.copyOf(out, length));
                     int playing = 0;
                     for (Sink s : sinks) if (s.streaming) playing++;
-                    if (playing > 2) pool = Math.max(least, Math.min(pool, 35));
-                    else if (sequence % 500 == 0 && !(deaf && Ws.now() - eased < 30000)) pool = Math.min(most, pool + 4);
+                    int top = playing > 2 ? Math.max(least, Math.min(most, 35)) : most;
+                    pool = Math.min(top, sequence % 500 == 0 && !(deaf && Ws.now() - eased < 30000) ? pool + 4 : pool);
                 }
             }
             frames = 0;

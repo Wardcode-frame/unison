@@ -88,7 +88,8 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   room, and then the next packet of music follows. So each refusal means that at least one packet left, and no more than
   60 may be unaccounted for. To have a question for each packet, Unison makes the packets larger the longer the answers
   take, up to 40 ms of music, which lowers the quality a little. (A radio with room for only two packets that tells more
-  than 10 ms late that it has room again could let two questions pass for one packet.)
+  than 10 ms late that it has room again could let two questions pass for one packet, and one with room for a single
+  packet can hide after the check below that it is a little too slow.)
 - A speaker that takes longer than about 32 ms to refuse is too slow for that. Only then, refusals that come as fast as
   usual on average count as proof that nothing waits. A radio that is just a little too slow can hide behind those.
 - If the doubts last, the music stops until nothing can wait any more, and Unison measures again what is usual. It does
