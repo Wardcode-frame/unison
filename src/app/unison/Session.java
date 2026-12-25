@@ -421,8 +421,9 @@ public final class Session extends Service {
 
     /** Forgets whatever was about to happen. */
     void cancel() {
-        boolean paused = greeting && resume && own != null && own.cut;
-        if (greeting && own != null) own.restore();
+        boolean looked = greeting && own != null;
+        if (looked) own.restore();
+        boolean paused = looked && resume && own.cut, alone = looked && own.alone();
         greeting = mixing = offered = joining = failed = again = resume = guess = false;
         asking = 0;
         solo = next = hint = null;
@@ -430,7 +431,7 @@ public final class Session extends Service {
         own = null;
         if (held) Phone.awake(radio(this), false);
         held = false;
-        if (paused) replay();
+        if (paused) replay(alone);
         changed();
     }
 
@@ -460,7 +461,7 @@ public final class Session extends Service {
                 // Music apps pause when Bluetooth goes off.
                 if (!resume || s.state != Bt.State.READY) continue;
                 resume = false;
-                replay();
+                replay(false);
             }
         }));
         for (Bt.Sink s : bt.sinks) {
@@ -648,15 +649,16 @@ public final class Session extends Service {
     /** Whether a Bluetooth speaker is there, Android's or our own, so that music would not come out of the phone. */
     private boolean plays() {
         boolean any = false;
-        for (Local l : locals.values()) any |= l.sink == null ? rank(l.device.getType()) == 5 : l.on && l.ready();
+        for (Local l : locals.values()) any |= l.sink != null && l.on && l.ready();
+        for (AudioDeviceInfo d : getSystemService(AudioManager.class).getDevices(AudioManager.GET_DEVICES_OUTPUTS)) any |= rank(d.getType()) == 5;
         return any;
     }
 
     /** Presses play unless the music goes on by itself. It takes a moment to show whether it did pause, or to connect. */
-    private void replay() {
+    private void replay(boolean anywhere) {
         Bt b = bt;
         main.postDelayed(() -> {
-            if (now == this && bt == b && !hearing() && plays()) play();
+            if ((now == this || now == null) && bt == b && !hearing() && (anywhere || plays())) play();
         }, 5000);
     }
 
