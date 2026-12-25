@@ -405,7 +405,6 @@ public final class Session extends Service {
                     guess = solo != null && plain.get(solo) < 3;
                     // The one that Android played to last is also the one it comes back to by itself, so leave the others.
                     for (String address : maybe) if (solo != null && !address.equals(solo)) probe.leave(address);
-                    probe.close();
                     asking = OFF;
                     changed();
                 });
@@ -422,6 +421,8 @@ public final class Session extends Service {
 
     /** Forgets whatever was about to happen. */
     void cancel() {
+        boolean paused = greeting && resume && own != null && own.cut;
+        if (greeting && own != null) own.restore();
         greeting = mixing = offered = joining = failed = again = resume = guess = false;
         asking = 0;
         solo = next = hint = null;
@@ -429,6 +430,7 @@ public final class Session extends Service {
         own = null;
         if (held) Phone.awake(radio(this), false);
         held = false;
+        if (paused) replay();
         changed();
     }
 
@@ -442,7 +444,9 @@ public final class Session extends Service {
     void several() {
         dark = true;
         greeting = held = false;
-        resume &= hearing(); // Or someone paused it since
+        // Or someone paused it since. But music apps also pause when Android lets go of a speaker.
+        resume &= hearing() || own != null && own.cut;
+        if (own != null) own.close();
         // One that is switched off takes ten seconds to give up on, so begin with those that worked before.
         String[] order = speakers.split("\n");
         Set<String> played = kept("played");
@@ -648,12 +652,12 @@ public final class Session extends Service {
         return any;
     }
 
-    /** Presses play unless the music goes on by itself. It takes a moment to show whether it did pause. */
+    /** Presses play unless the music goes on by itself. It takes a moment to show whether it did pause, or to connect. */
     private void replay() {
         Bt b = bt;
         main.postDelayed(() -> {
             if (now == this && bt == b && !hearing() && plays()) play();
-        }, 3500);
+        }, 5000);
     }
 
     /** Presses play in the music app. */

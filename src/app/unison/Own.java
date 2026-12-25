@@ -19,6 +19,9 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     /** Whether each is connected or there, without those that Android would not ask. */
     final Map<String, Boolean> answers = new HashMap<>();
     private final boolean once;
+    /** The speakers that Android played to before this looked for others, and whether it let go of one since. */
+    private final List<String> had = new ArrayList<>();
+    boolean cut;
     private double end;
     private BluetoothProfile music;
     private boolean done, closed;
@@ -52,6 +55,7 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     @Override public void onServiceConnected(int profile, BluetoothProfile p) {
         if (closed) radio.closeProfileProxy(profile, p);
         else music = p;
+        if (once) for (String address : left) if (state(address) == BluetoothProfile.STATE_CONNECTED) had.add(address);
         keep();
     }
 
@@ -68,6 +72,7 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     @Override public void run() {
         if (closed) return;
         keep();
+        if (music != null && radio.isEnabled()) for (String address : had) cut |= state(address) == BluetoothProfile.STATE_DISCONNECTED;
         if (!done) {
             if (music != null && !left.isEmpty()) look(left.get(0));
             // Whoever is connected already is there, even if this phone does not let apps connect anyone.
@@ -134,6 +139,11 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     /** Has Android let go of a speaker. */
     void leave(String address) {
         if (music != null) ask("disconnect", device(radio, address));
+    }
+
+    /** Has Android play to the same speakers again as before. */
+    void restore() {
+        if (cut && radio.isEnabled()) for (String address : had) if (music != null && state(address) == BluetoothProfile.STATE_DISCONNECTED) ask("connect", device(radio, address));
     }
 
     private Object ask(String what, BluetoothDevice device) {
