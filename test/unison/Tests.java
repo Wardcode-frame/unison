@@ -361,7 +361,12 @@ public final class Tests {
     static int[] radio(int answer, int jitter, int learnt, double packet, int seed, int minutes, int shift) {
         Random random = new Random(seed);
         Count c = new Count();
-        for (int i = 0; i < 24; i++) c.measure(learnt + random.nextInt(jitter + 1));
+        double usual = packet > 21 ? 4 : packet, load = usual * 48 / 128 / 8; // One that is too slow was good before
+        for (int i = 0; i < 24; i++) {
+            // It plays already, so some questions wait for the rest of a packet.
+            double rest = random.nextDouble() < load ? random.nextDouble() * usual : 0;
+            c.measure(learnt + random.nextInt(jitter + 1) + rest);
+        }
         int sent = 0, held = 0, inside = 0, before = 0, room = c.begin(0), asked = 0, answered = -1, last = 0;
         int skipped = 0, gap = 0, later = 0, most = 0, frames = 8;
         double free = 0, next = 0;
@@ -406,10 +411,12 @@ public final class Tests {
 
     static void counts() {
         for (int answer : new int[] {5, 12, 20, 35, 60}) {
-            for (int jitter : new int[] {0, 8, 30}) {
+            for (int jitter : new int[] {0, 16, 30}) {
                 for (int seed = 0; seed < 20; seed++) {
-                    int[] r = radio(answer, jitter, answer, 4, seed + 900, 3, 0);
-                    check(r[0] == 0, "a good radio plays on: " + answer + " + " + jitter + " ms, " + seed + ", " + Arrays.toString(r));
+                    for (int packet : new int[] {4, 15}) {
+                        int[] r = radio(answer, jitter, answer, packet, seed, 1, 0);
+                        check(r[0] == 0, "a good radio plays on: " + answer + " + " + jitter + ", " + packet + " ms, " + seed + ", " + Arrays.toString(r));
+                    }
                 }
             }
             // Between these are some that it can't tell, if the speaker is slow. Then Phone notices the full channel.
