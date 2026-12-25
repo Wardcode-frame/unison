@@ -149,10 +149,14 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
 
     /** Has Android connect to the same speakers again as at the start, and to no other. */
     void restore() {
-        if (!radio.isEnabled()) return;
-        for (String address : tried) if (!had.contains(address) && state(address) != BluetoothProfile.STATE_DISCONNECTED) leave(address);
-        // One that it is just letting go of still counts as connected.
-        if (cut && music != null) for (String address : had) ask("connect", device(radio, address));
+        if (!radio.isEnabled() || music == null) return;
+        // It may be just about to connect to one, or to let go of another. That does not show yet, so ask in any case.
+        for (String address : tried) {
+            if (had.contains(address)) continue;
+            leave(address);
+            cut = true;
+        }
+        if (cut) for (String address : had) ask("connect", device(radio, address));
     }
 
     /** Whether the music came from the phone itself at the start. */

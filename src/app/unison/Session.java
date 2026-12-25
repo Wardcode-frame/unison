@@ -72,6 +72,8 @@ public final class Session extends Service {
     private boolean guess;
     /** Whether to press play once a speaker is there, because the music app was playing. */
     private boolean resume;
+    /** What {@link #replay} is about to do, or null. It outlasts this session. */
+    private Runnable replays;
     /** Whether Android keeps the radio awake for Unison, and no {@link Phone} is there yet to end that. */
     private boolean held;
     /** How many still have to let go of the radio, and whether to start when they have. */
@@ -329,7 +331,9 @@ public final class Session extends Service {
     /** Plays to every paired speaker, which takes switching Android's own Bluetooth off. */
     void start() {
         if (greeting) return;
-        boolean music = resume || hearing();
+        boolean music = resume || hearing() || replays != null;
+        main.removeCallbacks(replays);
+        replays = null;
         if (bt instanceof Phone) normal();
         else cancel();
         resume = music;
@@ -657,9 +661,11 @@ public final class Session extends Service {
     /** Presses play unless the music goes on by itself. It takes a moment to show whether it did pause, or to connect. */
     private void replay(boolean anywhere) {
         Bt b = bt;
-        main.postDelayed(() -> {
+        replays = () -> {
+            replays = null;
             if ((now == this || now == null) && bt == b && !hearing() && (anywhere || plays())) play();
-        }, 5000);
+        };
+        main.postDelayed(replays, 5000);
     }
 
     /** Presses play in the music app. */
@@ -1058,6 +1064,7 @@ public final class Session extends Service {
         quitting = true;
         if (now == this) now = null;
         main.removeCallbacksAndMessages(null);
+        if (replays != null) main.postDelayed(replays, 5000);
         AudioRecord r = record;
         record = null;
         if (r != null) {
