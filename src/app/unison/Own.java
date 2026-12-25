@@ -26,6 +26,10 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     private double end;
     /** Android's music service, or null while it is not there, and the last one, which has to be given back. */
     private BluetoothProfile music, last;
+    /** Android's hands-free service, once it was there. */
+    private BluetoothProfile calls;
+    /** The speakers whose hands-free part was ended once although nothing else was wrong. */
+    private final Set<String> quiet = new HashSet<>();
     private boolean done, closed;
     /** Whether there was a radio link to the first one since it was asked for. */
     private boolean seen;
@@ -47,6 +51,7 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
         left = new ArrayList<>(speakers);
         end = Ws.now() + limit;
         if (!radio.getProfileProxy(c.getApplicationContext(), this, BluetoothProfile.A2DP)) refuse();
+        radio.getProfileProxy(c.getApplicationContext(), this, BluetoothProfile.HEADSET);
         main.post(this);
     }
 
@@ -55,15 +60,23 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     }
 
     @Override public void onServiceConnected(int profile, BluetoothProfile p) {
-        if (closed) radio.closeProfileProxy(profile, p);
-        else music = last = p;
+        if (closed) {
+            radio.closeProfileProxy(profile, p);
+            return;
+        }
+        if (profile == BluetoothProfile.HEADSET) {
+            calls = p;
+            keep();
+            return;
+        }
+        music = last = p;
         if (once && tried.isEmpty()) for (String address : left) if (state(address) == BluetoothProfile.STATE_CONNECTED) had.add(address);
         were.addAll(had);
         keep();
     }
 
     @Override public void onServiceDisconnected(int profile) {
-        music = null;
+        if (profile == BluetoothProfile.A2DP) music = null;
     }
 
     private void refuse() {
@@ -92,16 +105,26 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
 
     /**
      * Android's own screens connect whatever got a link within the last 35 seconds once Bluetooth is on. More music
-     * channels may well end those that play, so stop that before it gets there.
+     * channels may well end those that play, so stop that before it gets there. Android also connects them a few seconds
+     * after the hands-free part. But a speaker may insist on that one, so end it only once.
      */
     void keep() {
-        for (String address : others.get()) if (state(address) % 3 != 0) leave(address); // Connecting (1) or connected (2)
+        for (String address : others.get()) if (on(music, address) || on(calls, address) && quiet.add(address)) leave(address);
+    }
+
+    /** Whether Android is connected to a speaker for that, or about to be. */
+    private boolean on(BluetoothProfile what, String address) {
+        return state(what, address) % 3 != 0; // Connecting (1) or connected (2)
     }
 
     /** What Android says about its music connection to a speaker. */
     int state(String address) {
+        return state(music, address);
+    }
+
+    private int state(BluetoothProfile what, String address) {
         try {
-            if (music != null) return music.getConnectionState(device(radio, address));
+            if (what != null) return what.getConnectionState(device(radio, address));
         } catch (RuntimeException e) {
             Log.add("Android refuses: " + e);
         }
@@ -112,6 +135,7 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
         BluetoothDevice device = device(radio, address);
         int state = state(address);
         double now = Ws.now();
+        if (!once && asked == 0 && state == BluetoothProfile.STATE_CONNECTING) asked = now; // Android began by itself
         if (once && asked > 0) seen |= Boolean.TRUE.equals(Phone.call(Phone.hidden(BluetoothDevice.class, "isConnected", 0), device));
         if (state == BluetoothProfile.STATE_CONNECTED) {
             were.add(address);
@@ -129,6 +153,10 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
             Object answer = refused ? null : ask("connect", device);
             if (answer == null && !refused) refuse();
             if (once && Boolean.FALSE.equals(answer)) settle(address, null);
+        } else if (!once && !refused && asked > 0 && state == BluetoothProfile.STATE_CONNECTING && now - asked > 10000) {
+            // Android can lose a request while it is busy with another speaker, and would wait 30 seconds for nothing.
+            asked = now - 2000;
+            ask("disconnect", device);
         }
     }
 
@@ -144,7 +172,10 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     /** Has Android let go of a speaker. */
     void leave(String address) {
         cut |= were.contains(address);
-        if (music != null) ask("disconnect", device(radio, address));
+        BluetoothDevice device = device(radio, address);
+        if (music != null) ask("disconnect", device);
+        // Or Android would come back to it for that, and then for the music too.
+        if (on(calls, address)) Log.add("Asks Android to end hands-free with " + device.getName() + ": " + Phone.call(Phone.hidden(BluetoothHeadset.class, "disconnect", 1), calls, device));
     }
 
     /** Has Android connect to the same speakers again as at the start, and to no other. */
@@ -173,6 +204,7 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
     void close() {
         closed = true;
         if (last != null) radio.closeProfileProxy(BluetoothProfile.A2DP, last);
-        music = last = null;
+        if (calls != null) radio.closeProfileProxy(BluetoothProfile.HEADSET, calls);
+        music = last = calls = null;
     }
 }

@@ -77,7 +77,9 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   Then it asks each speaker for a channel that does not exist (PSM 0x1001). One that lists Enhanced Retransmission Mode
   says no within milliseconds. For one with only basic mode Android says nothing at all, so 2.5 s of silence means that
   it needs Android. If nothing else plays then, or another speaker needs Android too, Unison tries it all the same.
-- Android then lets go of the other speakers, which makes that one the speaker it goes back to when Bluetooth comes on.
+- Android then lets go of the other speakers, hands-free included, or it would go back to one of them when Bluetooth
+  comes on. While it is busy with another speaker it can lose the request for the right one and wait 30 seconds for
+  nothing, so Unison cancels one that takes 10 seconds and asks again.
 - Android forgets a PSM when the last app socket on it closes, even if its own music service uses the number again by
   then. That service could then not connect to any speaker until Bluetooth restarts. So before Bluetooth comes on, Unison
   listens on both PSMs, which keeps them taken, and only lets go once Bluetooth is off again.
@@ -88,8 +90,8 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
   room, and then the next packet of music follows. So each refusal means that at least one packet left, and no more than
   60 may be unaccounted for. To have a question for each packet, Unison makes the packets larger the longer the answers
   take, up to 40 ms of music, which lowers the quality a little. (A radio with room for only two packets that tells more
-  than 10 ms late that it has room again could let two questions pass for one packet, and one with room for a single
-  packet can hide after the check below that it is a little too slow.)
+  than 10 ms late that it has room again could let two questions pass for one packet. One with room for a single packet
+  lets several pass, so there the count does not help.)
 - A speaker that takes longer than about 32 ms to refuse is too slow for that. Only then, refusals that come as fast as
   usual on average count as proof that nothing waits. A radio that is just a little too slow can hide behind those.
 - If the doubts last, the music stops until nothing can wait any more, and Unison measures again what is usual. It does

@@ -381,6 +381,8 @@ public final class Session extends Service {
         Set<String> played = kept("played"), known = kept("plain");
         List<String> all = new ArrayList<>();
         for (String line : speakers.split("\n")) all.add(line.split(" ")[0]);
+        // Android comes back to the one it connected to last.
+        all.sort(Comparator.comparing(known::contains));
         own = new Own(this, radio, all, all.size() * 6000 + 3000, true, this::ours, probe -> {
             Map<String, Boolean> there = probe.answers;
             List<String> maybe = new ArrayList<>(all);
@@ -619,7 +621,7 @@ public final class Session extends Service {
         failed = false;
         if (own != null) own.close();
         // Calling a speaker that is off holds up the music of the others.
-        own = new Own(this, radio(this), Collections.singleton(solo), bt == null ? 45000 : 20000, false, this::ours, keeper -> {
+        own = new Own(this, radio(this), Collections.singleton(solo), bt == null ? 45000 : 30000, false, this::ours, keeper -> {
             boolean ok = keeper.answers.containsValue(true);
             if (bt == null) keeper.close();
             joining = false;
