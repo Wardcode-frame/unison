@@ -572,6 +572,7 @@ public final class Session extends Service {
     void calm() {
         mixing = false;
         asking = 0;
+        if (bt != null) bt.soon = false;
         outputs();
     }
 

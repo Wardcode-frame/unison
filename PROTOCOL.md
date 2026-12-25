@@ -92,7 +92,11 @@ service and keeps the radio running. Unison holds that state with `enableBLE()` 
 - A speaker that takes longer than about 32 ms to refuse is too slow for that. Only then, refusals that come as fast as
   usual on average count as proof that nothing waits. A radio that is just a little too slow can hide behind those.
 - If the doubts last, the music stops until nothing can wait any more, and Unison measures again what is usual. It does
-  the same first when a speaker seems slow at the start, because that may just be a busy radio.
+  the same first when a speaker seems slow at the start, because that may just be a busy radio. If the first refusals
+  after the music stopped were just as fast, nothing had waited: the radio is busy but keeps up. Then Unison goes by the
+  average as well, or the music would stop again and again.
+- Unison starts to count before Android asks whether to turn Bluetooth on, because whatever waits in Android's queue when
+  Bluetooth comes on counts too.
 - After 30 seconds without a refusal Unison gives the speaker up as lost. One that never sent any, not even at the
   start, plays without this limit.
 - Android's own screens (SettingsLib) connect a paired speaker whose services they hear about within 35 seconds after it

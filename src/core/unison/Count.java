@@ -12,8 +12,8 @@ package unison;
 public final class Count {
     /** So many packets may be unaccounted for. */
     private static final int MOST = 60;
-    /** So many may wait when it begins. */
-    private static final int BEGIN = 25;
+    /** So many may wait when it begins, and when the speaker seemed slow, which may just have been a busy radio. */
+    private static final int BEGIN = 25, LATE = 100;
     /** The time between an answer and the next question, until it is measured. */
     private static final int BREAK = 5;
     /** Up to which packet all are gone, and how many were sent when it was last told. */
@@ -32,10 +32,15 @@ public final class Count {
     private int measured, asked;
     /** Whether nothing waited for sure when the usual time was measured. */
     private boolean proven;
+    /** Whether the radio is so busy that questions take too long, although it keeps up with the music. */
+    private boolean tight;
+    /** How many answers came since the music rests, and how long the early ones took on average. */
+    private int rested;
+    private double early;
 
     /** Begins after so many packets, and gives back how many are allowed for now. */
     public int begin(int sent) {
-        sure = sent - BEGIN;
+        sure = sent - (slow() ? LATE : BEGIN);
         return rests() ? sent : sure + MOST;
     }
 
@@ -72,7 +77,7 @@ public final class Count {
 
     /** Whether the largest packet is over before there can be a question for it. */
     private boolean slow() {
-        return usual > most * Sbc.FRAME / 48. - 8;
+        return usual > most * Sbc.FRAME / 48. - (tight ? 14 : 8);
     }
 
     /**
@@ -92,13 +97,20 @@ public final class Count {
      * @return how many are allowed now
      */
     public int answer(double took, double round, int before, int room) {
+        rested = rests() ? rested + 1 : 0;
+        if (rested == 1) early = 0;
+        if (rested > 6 && rested < 27) early += Math.min(took, 200) / 20;
         if (rests() && sure < before) {
             restart(-6); // The radio itself still holds some after the last one left Android
         } else if (rests() || usual == 0) {
             measure(took);
             if (measured > 23) {
                 proven = sure == before;
+                double loaded = cycle - BREAK;
                 settle();
+                // If answers were as fast right after the music stopped, nothing had waited, and those before were fine.
+                tight = proven && doubts > 0 && early < usual + 2 && loaded < usual + 12;
+                if (tight) usual = Math.max(usual, loaded);
                 doubts = asked = 0;
             }
         }

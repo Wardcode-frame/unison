@@ -57,6 +57,8 @@ class Bt {
     int patience = 6000;
     /** Whether speakers cannot be heard any more, only played to. */
     volatile boolean deaf;
+    /** Whether it may become {@link #deaf} at any moment, so that no more may wait in Android than then. */
+    volatile boolean soon;
     private boolean inquiring;
     private final ArrayDeque<byte[]> commands = new ArrayDeque<>();
     private int slots = 1, asked;
@@ -1212,7 +1214,7 @@ class Bt {
             }
             int fits = Math.min(1017, c.mtu);
             // With small packets there would be more of them than Phone can keep an eye on.
-            while (frames == 0 && pool > least && length + (deaf ? few : 1) * Sbc.length(pool) > fits) pool--;
+            while (frames == 0 && pool > least && length + (deaf || soon ? few : 1) * Sbc.length(pool) > fits) pool--;
             if (frames == 0) even = pool; // One quality for a whole packet
             length += sbc.encode(block, even, out, length);
             // 1017 bytes fill the largest radio packet.

@@ -167,6 +167,7 @@ final class Phone extends Bt {
      * any speaker until Bluetooth restarts. So this has to last until Bluetooth is off again.
      */
     void hold() {
+        soon = true;
         follow();
         List<BluetoothServerSocket> made = new ArrayList<>();
         Method listen = hidden(BluetoothAdapter.class, "listenUsingInsecureL2capOn", 1);
@@ -186,7 +187,7 @@ final class Phone extends Bt {
         shut(made);
     }
 
-    /** Keeps an eye on all speakers while {@link #deaf}. */
+    /** Keeps an eye on all speakers until neither {@link #soon} nor {@link #deaf}. */
     void follow() {
         List<Link> all;
         synchronized (this) {
@@ -521,10 +522,14 @@ final class Phone extends Bt {
                 double answered = 0, last = 0;
                 int late = 0, missed = 0;
                 boolean begun = false, ever = count.usual > 0;
-                while (!closed) {
-                    if (!deaf) {
-                        pause(() -> closed || deaf, 1000);
-                        continue;
+                while (true) {
+                    synchronized (Phone.this) {
+                        if (closed || !soon && !deaf) {
+                            watched = false;
+                            room = Integer.MAX_VALUE;
+                            Phone.this.notifyAll();
+                            return;
+                        }
                     }
                     int before = sent;
                     if (answered == 0) answered = Ws.now();
@@ -545,7 +550,7 @@ final class Phone extends Bt {
                         count.missed();
                         last = 0;
                         // A link that is gone ends by itself after 20 seconds. One that stays without a word is no use.
-                        if (!free && Ws.now() - answered > 30000) {
+                        if (deaf && !free && Ws.now() - answered > 30000) {
                             note(s, "never answered");
                             close();
                         }
@@ -660,7 +665,7 @@ final class Phone extends Bt {
                         // Too early for an answer, so wait for the first one.
                         if (deaf && room == Integer.MAX_VALUE) room = sent;
                     }
-                    if (queue == s.queue) pause(() -> closed || !deaf || sent < room, Long.MAX_VALUE / 2);
+                    if (queue == s.queue) pause(() -> closed || sent < room, Long.MAX_VALUE / 2);
                     synchronized (Phone.this) {
                         // Nobody hears the answer to a signal then, and the music comes first.
                         if (queue != s.queue && deaf && sent >= room) continue;

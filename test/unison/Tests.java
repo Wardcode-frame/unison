@@ -356,10 +356,16 @@ public final class Tests {
     /**
      * Plays a minute over a radio that holds so many packets, one after the other on the air. Each takes 4 ms, but
      * {@code packet} ms from one second to another, and {@code first} ms while it is measured. Unless it holds only one,
-     * the radio is a little late to tell that it has room again. Gives back how many packets were skipped in all, and since ten
-     * seconds after that, the longest time without one in ms, and how many waited in Android's queue at most.
+     * the radio is a little late to tell that it has room again. Gives back how many packets were skipped in all, and
+     * since ten seconds after that, the longest time without one in ms, how many waited in Android's queue at most, and
+     * how often there was none for half a second.
      */
     static int[] radio(int answer, int jitter, int learnt, double first, double packet, int from, int to, int buffers, int seed) {
+        return radio(answer, jitter, learnt, first, packet, from, to, buffers, 0, seed);
+    }
+
+    /** The same, but so many packets wait when it begins. */
+    static int[] radio(int answer, int jitter, int learnt, double first, double packet, int from, int to, int buffers, int inside, int seed) {
         Random random = new Random(seed);
         Count c = new Count();
         int late = buffers > 1 ? 5 : 0;
@@ -368,8 +374,8 @@ public final class Tests {
             c.measure(learnt + random.nextInt(jitter + 1) + (random.nextDouble() < first / 21 ? random.nextDouble() * first : 0));
         }
         c.settle();
-        int sent = 0, held = 0, inside = 0, before = 0, room = c.begin(0), asked = 0, answered = -1, last = 0;
-        int skipped = 0, after = 0, gap = 0, most = 0, start = 0, round = 0;
+        int sent = 0, held = 0, before = 0, room = c.begin(0), asked = 0, answered = -1, last = 0;
+        int skipped = 0, after = 0, pauses = 0, gap = 0, most = 0, start = 0, round = 0;
         boolean waits = false;
         double air = 0, next = 0;
         ArrayDeque<Double> inRadio = new ArrayDeque<>();
@@ -415,10 +421,11 @@ public final class Tests {
                 inside++;
                 last = now;
             }
+            if (now - last == 500) pauses++;
             gap = Math.max(gap, now - last);
             most = Math.max(most, inside);
         }
-        return new int[] {skipped, after, gap, most};
+        return new int[] {skipped, after, gap, most, pauses};
     }
 
     static void counts() {
@@ -428,10 +435,10 @@ public final class Tests {
                 for (int jitter : new int[] {0, 8, 16, 30}) {
                     String what = answer + " + " + jitter + " ms, " + seed + ": ";
                     for (int packet : new int[] {4, 15}) {
-                        boolean slow = answer + jitter / 2 + packet / 3 > 24;
-                        int[] r = radio(answer, jitter, answer, packet, packet, 0, slow ? 0 : 99, buffers, seed);
-                        check(slow ? r[1] == 0 && r[2] < 5000 : r[0] == 0, "a good radio plays on, but one that seems slow only "
-                            + "after a pause to make sure: " + what + packet + " ms, " + Arrays.toString(r));
+                        int[] r = radio(answer, jitter, answer, packet, packet, 0, 99, buffers, seed);
+                        boolean fast = answer + jitter / 2 + packet / 3 <= 24;
+                        check(fast ? r[0] == 0 : r[4] < 3 && r[2] < 11000, "a good radio plays on, after a pause to make sure if "
+                            + "it seems slow: " + what + packet + " ms, " + Arrays.toString(r));
                     }
                     if (answer + jitter / 2 > 28) continue; // Too slow to be sure
                     for (int packet : new int[] {22, 25, 30, 36, 40, 60, 200}) {
@@ -449,6 +456,10 @@ public final class Tests {
             check(r[2] < 5000 && r[0] < 150, "a speaker that became slower pauses once: " + Arrays.toString(r));
             r = radio(18, 0, 40, 4, 40, 10, 40, buffers, seed);
             check(r[3] < 100, "one that only seemed slow is counted: " + Arrays.toString(r));
+            r = radio(24, 4, 24, 4, 15, 0, 99, buffers, seed);
+            check(r[4] < 2, "a busy radio that keeps up pauses only once: " + Arrays.toString(r));
+            r = radio(12, 8, 12, 50, 50, 0, 99, buffers, 190, seed);
+            check(buffers < 2 || r[3] <= 200, "even a nearly full queue does not overflow: " + Arrays.toString(r));
         }
     }
 
