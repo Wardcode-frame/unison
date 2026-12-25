@@ -267,10 +267,14 @@ final class Phone extends Bt {
                 for (Sink o : sinks) if (o.picky) first = false;
                 if (first) {
                     // Nearly always one that only Android can play to. Trying any longer costs the others radio time.
-                    if (!l.open(1, AVDTP, 3000)) throw picky(s);
+                    if (!l.open(1, AVDTP, 3000)) {
+                        s.hasty = s.trusted = true; // So the next time it gets all it takes
+                        throw picky(s);
+                    }
                     l.start();
                     return;
                 }
+                s.hasty = false;
                 // Android asks for a transfer mode that this speaker does not know, and gives up. That also makes it
                 // use the plain mode for whatever else is waiting for the same link, so once the link is down, let
                 // the channels for signals and music wait behind a third.

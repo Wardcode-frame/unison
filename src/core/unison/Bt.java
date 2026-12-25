@@ -1039,6 +1039,8 @@ class Bt {
         int spare;
         /** Whether only Android's own music service can play to it. */
         volatile boolean picky;
+        /** Whether that is only a guess, after a short try. */
+        volatile boolean hasty;
         /** Whether it did not answer at all the last time. */
         volatile boolean absent;
         /** Whether it is known to work. */

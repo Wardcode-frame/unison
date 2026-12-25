@@ -536,6 +536,12 @@ public final class Session extends Service {
             any |= s.state == Bt.State.READY;
             other |= s.picky && s != one;
         }
+        for (Bt.Sink s : bt.sinks) {
+            if (!s.picky || !s.hasty || any && !other) continue;
+            // Android can only play to one of them, or nobody else is there. So it is worth a longer try.
+            bt.connect(s);
+            return;
+        }
         if (guess && (other || !any)) {
             // Then it may have been the wrong one, so try it too.
             guess = false;
