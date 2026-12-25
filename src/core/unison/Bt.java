@@ -513,6 +513,7 @@ class Bt {
                     return;
                 }
                 s.state = State.READY;
+                s.picky = false; // It may have been until this try
                 s.tries = 0;
                 s.problem = null;
             }

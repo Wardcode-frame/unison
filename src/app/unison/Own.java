@@ -153,8 +153,8 @@ final class Own implements BluetoothProfile.ServiceListener, Runnable {
         // It may be just about to connect to one, or to let go of another. That does not show yet, so ask in any case.
         for (String address : tried) {
             if (had.contains(address)) continue;
+            cut |= !had.isEmpty() || state(address) != BluetoothProfile.STATE_DISCONNECTED;
             leave(address);
-            cut = true;
         }
         if (cut) for (String address : had) ask("connect", device(radio, address));
     }
